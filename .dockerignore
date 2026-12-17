@@ -1,0 +1,8 @@
+.git
+dist
+server/.admin-key.json
+*.bat
+*.ico
+README.md
+config
+scripts

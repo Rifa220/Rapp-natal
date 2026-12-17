@@ -1,0 +1,26 @@
+[
+  {
+    "id": "item-01",
+    "name": "Produto Exemplo A",
+    "description": "Descrição curta do primeiro item disponível no catálogo.",
+    "priceValue": 49.9,
+    "price": "R$ 49,90",
+    "variants": ["Padrão", "Especial"]
+  },
+  {
+    "id": "item-02",
+    "name": "Produto Exemplo B",
+    "description": "Descrição curta do segundo item disponível no catálogo.",
+    "priceValue": 89.9,
+    "price": "R$ 89,90",
+    "variants": ["P", "M", "G"]
+  },
+  {
+    "id": "item-03",
+    "name": "Produto Exemplo C",
+    "description": "Descrição curta do terceiro item disponível no catálogo.",
+    "priceValue": 149.9,
+    "price": "R$ 149,90",
+    "variants": ["Clássico", "Premium"]
+  }
+]

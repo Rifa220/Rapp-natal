@@ -1,0 +1,15 @@
+{
+  "name": "app-natal",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "App Natal — Portal minimalista de encomendas com links efêmeros",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node server/app.mjs",
+    "build": "node scripts/build.mjs",
+    "audit": "node scripts/audit.mjs"
+  }
+}

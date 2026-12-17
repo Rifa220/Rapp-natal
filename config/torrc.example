@@ -1,0 +1,14 @@
+# Exemplo padrão de configuração de Onion Service v3 (documentação oficial do Tor Project)
+# Adicione este bloco ao seu /etc/tor/torrc em um servidor Linux configurado com firewall restritivo.
+#
+# Fluxo recomendado (tudo em loopback 127.0.0.1):
+# Tor (porta 80 .onion) -> Nginx (127.0.0.1:8081) -> App Node efêmero (127.0.0.1:8080)
+#
+# Pré-requisitos:
+# 1. O Nginx deve escutar APENAS em 127.0.0.1:8081 (conforme config/nginx.conf).
+# 2. O app Node (server/app.mjs) escuta APENAS em 127.0.0.1:8080.
+# 3. O diretório HiddenServiceDir deve ter permissão 700 pertencente ao usuário do serviço Tor.
+
+HiddenServiceDir /var/lib/tor/hardened_static_site/
+HiddenServiceVersion 3
+HiddenServicePort 80 127.0.0.1:8081

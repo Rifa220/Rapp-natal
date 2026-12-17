@@ -1,0 +1,1183 @@
+#!/usr/bin/env node
+/**
+ * App Natal — Portal minimalista de encomendas com geração exclusiva pelo Admin:
+ * - Apenas duas áreas: /admin (painel do administrador) e /pedido/<token> (encomenda do cliente)
+ * - Rota / retorna 404 (nenhuma página pública de entrada)
+ * - Chave única criada pelo próprio usuário (armazenada com hash criptográfico scrypt em server/.admin-key.json)
+ * - Sessão do painel admin sem tempo limite (encerra apenas ao clicar em Sair ou fechar o servidor)
+ * - Links de encomenda com tempo limite escolhido no painel (padrão: 2 min) e autodestruição automática
+ * - Zero dependências externas, zero cookies, zero JavaScript no navegador, sem logs em disco
+ * - Escuta exclusivamente em 127.0.0.1
+ */
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = path.resolve(__dirname, "..");
+const SITE_DIR = path.join(PROJECT_ROOT, "site");
+const CATALOG_PATH = path.join(__dirname, "catalog.json");
+const SETTINGS_PATH = path.join(__dirname, "settings.json");
+const DEFAULT_KEY_FILE = path.join(__dirname, ".admin-key.json");
+
+const HOST = process.env.HOST || "127.0.0.1";
+const PORT = Number(process.env.PORT || 8080);
+const ENV_PUBLIC_URL = (process.env.PUBLIC_URL || "").trim().replace(/\/+$/, "");
+const DEFAULT_TTL_MINUTES = 2;
+const ALLOWED_TTL_MINUTES = new Set([1, 2, 5, 10, 15, 30]);
+const ORDER_TTL_MS = Number(process.env.ORDER_TTL_MS || 24 * 60 * 60 * 1000);
+const MAX_ACTIVE_LINKS = 500;
+const MAX_STORED_ORDERS = 500;
+const MAX_BODY_BYTES = 8192;
+
+const PRIVACY_HEADERS = {
+  "Content-Security-Policy":
+    "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none';",
+  "Referrer-Policy": "no-referrer",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Cross-Origin-Opener-Policy": "same-origin",
+  "Cross-Origin-Resource-Policy": "same-origin",
+  "Permissions-Policy":
+    "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
+  "Cache-Control": "no-store, no-cache, must-revalidate, private",
+  Pragma: "no-cache",
+};
+
+function loadCatalog() {
+  const raw = fs.readFileSync(CATALOG_PATH, "utf8");
+  return JSON.parse(raw);
+}
+
+function loadSettings() {
+  const defaults = {
+    appName: "App Natal",
+    deliveryFee: 0,
+    deliveryFeeLabel: "Taxa de entrega",
+    defaultInviteTemplate:
+      "Olá, {nome}!\n\nSeu link exclusivo para fazer a encomenda já está disponível:\n{link}\n\nEste convite é pessoal, de uso único e válido por {tempo}.",
+  };
+  if (!fs.existsSync(SETTINGS_PATH)) return defaults;
+  try {
+    return { ...defaults, ...JSON.parse(fs.readFileSync(SETTINGS_PATH, "utf8")) };
+  } catch {
+    return defaults;
+  }
+}
+
+function parsePriceNumber(item) {
+  if (typeof item.priceValue === "number" && Number.isFinite(item.priceValue)) {
+    return item.priceValue;
+  }
+  const normalized = String(item.price || "0").replace(/[^\d,.-]/g, "").replace(/\./g, "").replace(",", ".");
+  const parsed = Number.parseFloat(normalized);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function formatBrl(value) {
+  return `R$ ${Number(value).toFixed(2).replace(".", ",")}`;
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function formatRemaining(ms) {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const mins = String(Math.floor(totalSec / 60)).padStart(2, "0");
+  const secs = String(totalSec % 60).padStart(2, "0");
+  return `${mins}:${secs}`;
+}
+
+function safeEqual(a, b) {
+  const bufA = Buffer.from(String(a), "utf8");
+  const bufB = Buffer.from(String(b), "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function hashAdminKey(plainKey) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const hash = crypto.scryptSync(plainKey, salt, 64).toString("hex");
+  return { salt, hash };
+}
+
+function verifyAdminKeyHash(plainKey, record) {
+  if (!record || !record.salt || !record.hash) return false;
+  const derived = crypto.scryptSync(plainKey, record.salt, 64);
+  const stored = Buffer.from(record.hash, "hex");
+  if (derived.length !== stored.length) return false;
+  return crypto.timingSafeEqual(derived, stored);
+}
+
+function isHttpsRequest(req, publicUrl) {
+  if (publicUrl && publicUrl.startsWith("https://")) return true;
+  const proto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+  return proto === "https";
+}
+
+function getPublicOrigin(req, fallbackPort, publicUrlOverride = "") {
+  if (publicUrlOverride && /^https?:\/\/[a-zA-Z0-9._-]+(?::\d{1,5})?$/.test(publicUrlOverride)) {
+    return publicUrlOverride;
+  }
+  const forwardedHost = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
+  const rawHost = forwardedHost || String(req.headers.host || "").trim();
+  const safeHost = /^[a-zA-Z0-9._-]+(?::\d{1,5})?$/.test(rawHost) ? rawHost : `127.0.0.1:${fallbackPort}`;
+  const proto = isHttpsRequest(req, "") ? "https" : "http";
+  return `${proto}://${safeHost}`;
+}
+
+function getResponseHeaders(req, publicUrl) {
+  if (isHttpsRequest(req, publicUrl)) {
+    return {
+      ...PRIVACY_HEADERS,
+      "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+    };
+  }
+  return PRIVACY_HEADERS;
+}
+
+function renderLayout(title, bodyHtml, options = {}) {
+  const { headerLabel = "", headerRightHtml = "", wide = false, centered = false } = options;
+
+  const headerHtml = headerLabel
+    ? `<header class="site-header">
+        <div class="container${wide ? " container-wide" : ""} header-inner">
+          <span class="brand"><img class="brand-logo" src="/assets/logo.svg" alt="" width="28" height="28">${escapeHtml(headerLabel)}</span>
+          ${headerRightHtml ? `<div class="header-controls">${headerRightHtml}</div>` : ""}
+        </div>
+      </header>`
+    : "";
+
+  const mainClass = centered
+    ? "page-centered"
+    : `page-main container${wide ? " container-wide" : ""}`;
+
+  return `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#090b0f">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="App Natal">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex, nofollow">
+  <title>${escapeHtml(title)}</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
+  <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png">
+  <link rel="manifest" href="/assets/manifest.webmanifest">
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  ${headerHtml}
+  <main class="${mainClass}">
+    ${bodyHtml}
+  </main>
+</body>
+</html>`;
+}
+
+function renderAdminSetupPage(errorMsg = "") {
+  const errorBanner = errorMsg
+    ? `<div class="alert alert-error" role="alert">${escapeHtml(errorMsg)}</div>`
+    : "";
+
+  return renderLayout(
+    "App Natal · Criar Chave",
+    `<section class="panel panel-narrow">
+      <span class="badge"><span class="status-dot" aria-hidden="true"></span>Configuração Inicial</span>
+      <h1>Crie sua chave única</h1>
+      <p class="lead-small">
+        Escolha a sua chave pessoal para acessar o App Natal. Ela será salva localmente apenas como hash criptográfico e não terá limite de tempo de uso.
+      </p>
+      ${errorBanner}
+      <form class="order-form" method="POST" action="/admin/configurar">
+        <div class="form-row">
+          <label for="new_key">Nova chave (mín. 4 caracteres)</label>
+          <input id="new_key" name="new_key" type="password" minlength="4" maxlength="128" autocomplete="new-password" placeholder="Digite sua chave" required>
+        </div>
+        <div class="form-row">
+          <label for="confirm_key">Confirmar chave</label>
+          <input id="confirm_key" name="confirm_key" type="password" minlength="4" maxlength="128" autocomplete="new-password" placeholder="Repita sua chave" required>
+        </div>
+        <button class="button primary full" type="submit">Salvar chave e entrar</button>
+      </form>
+    </section>`,
+    { headerLabel: "App Natal", centered: true }
+  );
+}
+
+function renderAdminLoginPage(errorMsg = "") {
+  const errorBanner = errorMsg
+    ? `<div class="alert alert-error" role="alert">${escapeHtml(errorMsg)}</div>`
+    : "";
+
+  return renderLayout(
+    "App Natal · Acesso",
+    `<section class="panel panel-narrow">
+      <span class="badge"><span class="status-dot" aria-hidden="true"></span>Acesso Restrito</span>
+      <h1>App Natal</h1>
+      <p class="lead-small">
+        Digite a sua chave única para entrar no painel. A sessão permanece ativa sem limite de tempo até você sair.
+      </p>
+      ${errorBanner}
+      <form class="order-form" method="POST" action="/admin">
+        <div class="form-row">
+          <label for="admin_key">Sua chave de acesso</label>
+          <input id="admin_key" name="admin_key" type="password" autocomplete="current-password" placeholder="Digite sua chave" required>
+        </div>
+        <button class="button primary full" type="submit">Entrar no painel</button>
+      </form>
+    </section>`,
+    { headerLabel: "App Natal", centered: true }
+  );
+}
+
+function formatDurationLabel(minutes) {
+  return minutes === 1 ? "1 minuto" : `${minutes} minutos`;
+}
+
+function buildInviteMessage(clientName, fullUrl, ttlMinutes, customTemplate = "") {
+  const settings = loadSettings();
+  const durationText = formatDurationLabel(ttlMinutes);
+  const template = (customTemplate || settings.defaultInviteTemplate || "").trim();
+
+  if (template) {
+    let text = template
+      .replaceAll("{link}", fullUrl)
+      .replaceAll("{tempo}", durationText);
+    if (clientName) {
+      text = text.replaceAll("{nome}", clientName);
+    } else {
+      text = text.replace(/,\s*\{nome\}/g, "").replaceAll("{nome}", "").replace(/ {2,}/g, " ");
+    }
+    if (!text.includes(fullUrl)) {
+      text = `${text}\n\n${fullUrl}`;
+    }
+    return text.trim();
+  }
+
+  const greeting = clientName ? `Olá, ${clientName}!` : "Olá!";
+  return [
+    greeting,
+    "",
+    "Seu link exclusivo para fazer a encomenda já está disponível:",
+    fullUrl,
+    "",
+    `Este convite é pessoal, de uso único e válido por ${durationText}.`,
+  ].join("\n");
+}
+
+function renderAdminDashboard(adminToken, adminSession, activeLinksList, ordersList, publicOrigin, lastCreatedToken = "") {
+  const basePath = `/admin/${adminToken}`;
+
+  const headerRight = `
+    <span class="badge"><span class="status-dot" aria-hidden="true"></span>Sessão ativa</span>
+    <a class="button sm" href="${escapeHtml(basePath)}">Atualizar</a>
+    <form method="POST" action="${escapeHtml(basePath)}/sair">
+      <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+      <button class="button sm" type="submit">Sair</button>
+    </form>`;
+
+  const newestLink = lastCreatedToken
+    ? activeLinksList.find((item) => item.token === lastCreatedToken)
+    : null;
+
+  const newLinkBanner = newestLink
+    ? (() => {
+        const newestUrl = `${publicOrigin}/pedido/${newestLink.token}`;
+        const inviteText = buildInviteMessage(
+          newestLink.label,
+          newestUrl,
+          newestLink.ttlMinutes,
+          newestLink.inviteTemplate
+        );
+        return `<div class="alert alert-success">
+        <strong>Convite pronto para copiar e enviar (expira em ${formatRemaining(newestLink.expiresAt - Date.now())}):</strong>
+        <pre class="invite-box">${escapeHtml(inviteText)}</pre>
+        <div class="copy-line">
+          <code>${escapeHtml(newestUrl)}</code>
+        </div>
+      </div>`;
+      })()
+    : "";
+
+  const linksHtml =
+    activeLinksList.length === 0
+      ? `<div class="empty-state">Nenhum link ativo no momento. Gere um link acima para enviar ao cliente.</div>`
+      : activeLinksList
+          .map((link) => {
+            const fullUrl = `${publicOrigin}/pedido/${link.token}`;
+            const inviteText = buildInviteMessage(link.label, fullUrl, link.ttlMinutes, link.inviteTemplate);
+            const labelBadge = link.label
+              ? `<span class="badge badge-neutral">${escapeHtml(link.label)}</span>`
+              : "";
+            return `
+            <article class="item-card">
+              <div class="item-card-head">
+                <div class="section-heading">
+                  <span class="badge"><span class="status-dot" aria-hidden="true"></span>${formatRemaining(link.expiresAt - Date.now())}</span>
+                  ${labelBadge}
+                </div>
+                <span class="muted-small">${escapeHtml(formatDurationLabel(link.ttlMinutes))}</span>
+              </div>
+              <span class="invite-caption">Mensagem de convite (clique para selecionar tudo):</span>
+              <pre class="invite-box">${escapeHtml(inviteText)}</pre>
+              <div class="copy-line">
+                <code>${escapeHtml(fullUrl)}</code>
+              </div>
+              <div class="card-actions">
+                <a class="button sm" href="/pedido/${escapeHtml(link.token)}" target="_blank" rel="noreferrer">Abrir</a>
+                <form method="POST" action="${escapeHtml(basePath)}/revogar-link">
+                  <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+                  <input type="hidden" name="token" value="${escapeHtml(link.token)}">
+                  <button class="button sm danger" type="submit">Apagar link</button>
+                </form>
+              </div>
+            </article>`;
+          })
+          .join("");
+
+  const ordersHtml =
+    ordersList.length === 0
+      ? `<div class="empty-state">Nenhuma encomenda recebida ainda. Assim que um cliente confirmar, ela aparece aqui.</div>`
+      : ordersList
+          .map(
+            (order) => `
+        <article class="item-card">
+          <div class="item-card-head">
+            <div class="section-heading">
+              <code>${escapeHtml(order.code)}</code>
+              ${order.linkLabel ? `<span class="badge badge-neutral">${escapeHtml(order.linkLabel)}</span>` : ""}
+            </div>
+            <span class="muted-small">${escapeHtml(order.createdUtc)}</span>
+          </div>
+          <dl class="summary-list compact">
+            <div>
+              <dt>Item</dt>
+              <dd>${escapeHtml(order.itemName)}${order.variant ? ` (${escapeHtml(order.variant)})` : ""} × ${escapeHtml(order.quantity)}</dd>
+            </div>
+            <div>
+              <dt>Total</dt>
+              <dd>${escapeHtml(order.totalFormatted)}${order.deliveryFee > 0 ? ` (inclui entrega ${escapeHtml(order.deliveryFeeFormatted)})` : ""}</dd>
+            </div>
+            <div>
+              <dt>Entrega</dt>
+              <dd>${escapeHtml(order.deliveryAddress)}</dd>
+            </div>
+            ${
+              order.notes
+                ? `<div><dt>Obs.</dt><dd>${escapeHtml(order.notes)}</dd></div>`
+                : ""
+            }
+          </dl>
+          <div class="card-actions">
+            <form method="POST" action="${escapeHtml(basePath)}/apagar-pedido">
+              <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+              <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
+              <button class="button sm danger" type="submit">Apagar encomenda</button>
+            </form>
+          </div>
+        </article>`
+          )
+          .join("");
+
+  const clearOrdersForm =
+    ordersList.length > 0
+      ? `<form method="POST" action="${escapeHtml(basePath)}/limpar-pedidos">
+          <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+          <button class="button sm danger" type="submit">Limpar todas</button>
+        </form>`
+      : "";
+
+  return renderLayout(
+    "App Natal · Painel",
+    `<section class="stats-grid" aria-label="Resumo">
+      <div class="stat-card">
+        <span class="stat-label">Links ativos</span>
+        <span class="stat-value accent">${activeLinksList.length}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Encomendas em RAM</span>
+        <span class="stat-value">${ordersList.length}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Sessão Admin</span>
+        <span class="stat-value">Sem limite</span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h1>Gerar link de encomenda</h1>
+      <p class="lead-small">
+        Defina o prazo e gere um link exclusivo de uso único. Ele se apaga sozinho ao vencer o tempo ou após o envio.
+      </p>
+
+      ${newLinkBanner}
+
+      <form class="generator-form-wrap" method="POST" action="${escapeHtml(basePath)}/gerar-link">
+        <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+        <div class="generator-form">
+          <div class="form-row">
+            <label for="ttl_minutes">Tempo limite</label>
+            <select id="ttl_minutes" name="ttl_minutes">
+              <option value="1">1 minuto</option>
+              <option value="2" selected>2 minutos</option>
+              <option value="5">5 minutos</option>
+              <option value="10">10 minutos</option>
+              <option value="15">15 minutos</option>
+              <option value="30">30 minutos</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="link_label">Nome do cliente (para o convite)</label>
+            <input id="link_label" name="link_label" type="text" maxlength="60" placeholder="Ex.: João">
+          </div>
+          <button class="button primary" type="submit">Gerar convite e link</button>
+        </div>
+
+        <details class="invite-editor">
+          <summary>Personalizar texto do convite (opcional)</summary>
+          <div class="form-row">
+            <label for="invite_template">Use <code>{nome}</code>, <code>{link}</code> e <code>{tempo}</code></label>
+            <textarea id="invite_template" name="invite_template" rows="4" maxlength="500">${escapeHtml(loadSettings().defaultInviteTemplate)}</textarea>
+          </div>
+        </details>
+      </form>
+    </section>
+
+    <div class="admin-columns">
+      <section class="panel">
+        <div class="panel-head">
+          <div class="section-heading">
+            <h2>Links ativos</h2>
+            <span class="count-pill">${activeLinksList.length}</span>
+          </div>
+        </div>
+        <div class="stack-list">
+          ${linksHtml}
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div class="section-heading">
+            <h2>Encomendas recebidas</h2>
+            <span class="count-pill">${ordersList.length}</span>
+          </div>
+          ${clearOrdersForm}
+        </div>
+        <div class="stack-list">
+          ${ordersHtml}
+        </div>
+      </section>
+    </div>`,
+    { headerLabel: "App Natal", headerRightHtml: headerRight, wide: true }
+  );
+}
+
+function renderOrderPage(token, session, errorMsg = "", previous = {}) {
+  const catalog = loadCatalog();
+  const settings = loadSettings();
+  const remainingMs = Math.max(0, session.expiresAt - Date.now());
+  const entryPath = `/pedido/${token}`;
+  const selectedId = previous.productId || (catalog[0] ? catalog[0].id : "");
+  const variantVal = previous.variant || "";
+  const quantityVal = previous.quantity || "1";
+  const addressVal = previous.deliveryAddress || "";
+  const notesVal = previous.notes || "";
+  const ttlClass = ALLOWED_TTL_MINUTES.has(session.ttlMinutes) ? `ttl-${session.ttlMinutes}m` : "ttl-2m";
+
+  const allVariants = [...new Set(catalog.flatMap((item) => (Array.isArray(item.variants) ? item.variants : [])))];
+
+  const optionsHtml = catalog
+    .map((item) => {
+      const variantsMeta =
+        Array.isArray(item.variants) && item.variants.length > 0
+          ? `<div class="variant-tags">${item.variants.map((v) => `<span class="variant-tag">${escapeHtml(v)}</span>`).join("")}</div>`
+          : "";
+      return `
+      <label class="product-card">
+        <div class="product-card-top">
+          <span class="product-title-wrap">
+            <input type="radio" name="product_id" value="${escapeHtml(item.id)}" ${item.id === selectedId ? "checked" : ""} required>
+            <span class="product-name">${escapeHtml(item.name)}</span>
+          </span>
+          <span class="price">${escapeHtml(item.price)}</span>
+        </div>
+        <p class="product-desc">${escapeHtml(item.description)}</p>
+        ${variantsMeta}
+      </label>`;
+    })
+    .join("");
+
+  const variantSelectHtml =
+    allVariants.length > 0
+      ? `<div class="form-row">
+          <label for="variant">Opção / Variação</label>
+          <select id="variant" name="variant">
+            <option value="">Padrão do item</option>
+            ${allVariants
+              .map(
+                (v) =>
+                  `<option value="${escapeHtml(v)}" ${v === variantVal ? "selected" : ""}>${escapeHtml(v)}</option>`
+              )
+              .join("")}
+          </select>
+        </div>`
+      : "";
+
+  const deliveryNote =
+    settings.deliveryFee > 0
+      ? `<p class="fee-note">${escapeHtml(settings.deliveryFeeLabel)}: <strong>${escapeHtml(formatBrl(settings.deliveryFee))}</strong> (somada automaticamente ao total)</p>`
+      : "";
+
+  const errorBanner = errorMsg
+    ? `<div class="alert alert-error" role="alert">${escapeHtml(errorMsg)}</div>`
+    : "";
+
+  return renderLayout(
+    "Fazer Encomenda",
+    `<section class="panel">
+      <div class="panel-head">
+        <span class="badge"><span class="status-dot" aria-hidden="true"></span>Tempo restante: ${formatRemaining(remainingMs)}</span>
+        <span class="badge badge-neutral">Uso único</span>
+      </div>
+
+      <div class="timer-bar" aria-hidden="true">
+        <div class="timer-bar-fill ${ttlClass}"></div>
+      </div>
+
+      <h1>${session.label ? `Olá, ${escapeHtml(session.label)}` : "Fazer Encomenda"}</h1>
+      <p class="lead-small">
+        Selecione o item e informe o endereço de entrega dentro do prazo. Este link se apaga automaticamente ao confirmar ou expirar.
+      </p>
+
+      ${errorBanner}
+
+      <form class="order-form" method="POST" action="${escapeHtml(entryPath)}">
+        <input type="hidden" name="csrf" value="${escapeHtml(session.csrf)}">
+
+        <fieldset class="field-group">
+          <legend>Escolha o produto</legend>
+          <div class="product-grid">
+            ${optionsHtml}
+          </div>
+        </fieldset>
+
+        <div class="inline-pair">
+          ${variantSelectHtml}
+          <div class="form-row">
+            <label for="quantity">Quantidade</label>
+            <input id="quantity" name="quantity" type="number" min="1" max="20" value="${escapeHtml(quantityVal)}" required>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label for="delivery_address">Endereço completo de entrega</label>
+          <textarea id="delivery_address" name="delivery_address" rows="3" minlength="5" maxlength="300" required placeholder="Rua, número, complemento, bairro, cidade, estado e CEP...">${escapeHtml(addressVal)}</textarea>
+        </div>
+
+        <div class="form-row">
+          <label for="notes">Observações (opcional)</label>
+          <textarea id="notes" name="notes" rows="2" maxlength="200" placeholder="Ponto de referência ou instruções extras...">${escapeHtml(notesVal)}</textarea>
+        </div>
+
+        ${deliveryNote}
+
+        <button class="button primary full" type="submit">Confirmar encomenda</button>
+      </form>
+    </section>`
+  );
+}
+
+function renderOrderConfirmedPage(order) {
+  return renderLayout(
+    "Encomenda Confirmada",
+    `<section class="panel panel-narrow status-card">
+      <div class="status-icon ok" aria-hidden="true">✓</div>
+      <h1>Encomenda recebida</h1>
+      <p>
+        Sua encomenda foi registrada e este link temporário foi apagado automaticamente.
+      </p>
+
+      <div class="receipt-wrap">
+        <dl class="summary-list">
+          <div>
+            <dt>Código</dt>
+            <dd><code>${escapeHtml(order.code)}</code></dd>
+          </div>
+          <div>
+            <dt>Item</dt>
+            <dd>${escapeHtml(order.itemName)}${order.variant ? ` (${escapeHtml(order.variant)})` : ""}</dd>
+          </div>
+          <div>
+            <dt>Quantidade</dt>
+            <dd>${escapeHtml(order.quantity)} × ${escapeHtml(order.itemPrice)}</dd>
+          </div>
+          ${
+            order.deliveryFee > 0
+              ? `<div><dt>${escapeHtml(order.deliveryFeeLabel)}</dt><dd>${escapeHtml(order.deliveryFeeFormatted)}</dd></div>`
+              : ""
+          }
+          <div>
+            <dt>Total</dt>
+            <dd class="price">${escapeHtml(order.totalFormatted)}</dd>
+          </div>
+          <div>
+            <dt>Entrega</dt>
+            <dd>${escapeHtml(order.deliveryAddress)}</dd>
+          </div>
+          ${
+            order.notes
+              ? `<div><dt>Obs.</dt><dd>${escapeHtml(order.notes)}</dd></div>`
+              : ""
+          }
+        </dl>
+      </div>
+    </section>`,
+    { centered: true }
+  );
+}
+
+function renderExpiredPage() {
+  return renderLayout(
+    "Link Expirado",
+    `<section class="panel panel-narrow status-card">
+      <div class="status-icon expired" aria-hidden="true">×</div>
+      <h1>Link expirado</h1>
+      <p>
+        Este link de encomenda ultrapassou o tempo limite ou já foi utilizado e foi apagado automaticamente.
+      </p>
+    </section>`,
+    { centered: true }
+  );
+}
+
+function renderNotFoundPage() {
+  return renderLayout(
+    "404",
+    `<section class="panel panel-narrow status-card">
+      <div class="status-icon neutral" aria-hidden="true">404</div>
+      <h1>Não encontrado</h1>
+      <p>O recurso solicitado não está disponível.</p>
+    </section>`,
+    { centered: true }
+  );
+}
+
+function sendHtml(res, statusCode, html, method = "GET", baseHeaders = PRIVACY_HEADERS) {
+  const body = Buffer.from(html, "utf8");
+  res.writeHead(statusCode, {
+    ...baseHeaders,
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Length": String(body.length),
+  });
+  res.end(method === "HEAD" ? undefined : body);
+}
+
+function readFormBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error("BODY_TOO_LARGE"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      resolve(new URLSearchParams(raw));
+    });
+    req.on("error", reject);
+  });
+}
+
+function serveStaticAsset(req, res, pathname, baseHeaders = PRIVACY_HEADERS) {
+  const rel = pathname.replace(/^\/+/, "");
+  if (rel.split(/[\\/]/).some((seg) => seg.startsWith(".") || seg === "..")) {
+    sendHtml(res, 404, renderNotFoundPage(), req.method, baseHeaders);
+    return;
+  }
+
+  const filePath = path.resolve(SITE_DIR, rel);
+  if (!filePath.startsWith(SITE_DIR) || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    sendHtml(res, 404, renderNotFoundPage(), req.method, baseHeaders);
+    return;
+  }
+
+  const ext = path.extname(filePath).toLowerCase();
+  const mimeMap = {
+    ".css": "text/css; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
+  };
+  const contentType = mimeMap[ext];
+  if (!contentType) {
+    sendHtml(res, 404, renderNotFoundPage(), req.method, baseHeaders);
+    return;
+  }
+
+  const body = fs.readFileSync(filePath);
+  res.writeHead(200, {
+    ...baseHeaders,
+    "Content-Type": contentType,
+    "Content-Length": String(body.length),
+  });
+  res.end(req.method === "HEAD" ? undefined : body);
+}
+
+export function createAppServer(options = {}) {
+  const keyFilePath = options.keyFilePath || DEFAULT_KEY_FILE;
+  const fixedPlainKey = options.adminKey || process.env.ADMIN_KEY || null;
+  const publicUrlOverride = (options.publicUrl ?? ENV_PUBLIC_URL).trim().replace(/\/+$/, "");
+  const overrideTtlMs = options.overrideTtlMs ? Number(options.overrideTtlMs) : null;
+  const orderTtlMs = Number(options.orderTtlMs ?? ORDER_TTL_MS);
+
+  const activeLinks = new Map();
+  const storedOrders = new Map();
+  const adminSessions = new Map();
+
+  function loadStoredKeyRecord() {
+    if (!fs.existsSync(keyFilePath)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(keyFilePath, "utf8"));
+    } catch {
+      return null;
+    }
+  }
+
+  function hasConfiguredAdminKey() {
+    return Boolean(fixedPlainKey || loadStoredKeyRecord());
+  }
+
+  function verifyAdminLoginKey(providedKey) {
+    if (fixedPlainKey) {
+      return safeEqual(fixedPlainKey, providedKey);
+    }
+    const record = loadStoredKeyRecord();
+    return verifyAdminKeyHash(providedKey, record);
+  }
+
+  function savePersonalAdminKey(plainKey) {
+    const record = hashAdminKey(plainKey);
+    fs.writeFileSync(keyFilePath, JSON.stringify(record, null, 2), { encoding: "utf8", mode: 0o600 });
+  }
+
+  function deleteLink(token) {
+    const session = activeLinks.get(token);
+    if (session) {
+      clearTimeout(session.timer);
+      activeLinks.delete(token);
+    }
+  }
+
+  function deleteOrder(code) {
+    const order = storedOrders.get(code);
+    if (order) {
+      clearTimeout(order.timer);
+      storedOrders.delete(code);
+    }
+  }
+
+  function purgeAllExpired() {
+    const now = Date.now();
+    for (const [token, s] of activeLinks.entries()) {
+      if (now >= s.expiresAt) deleteLink(token);
+    }
+    for (const [code, o] of storedOrders.entries()) {
+      if (now >= o.expiresAt) deleteOrder(code);
+    }
+  }
+
+  function createEphemeralLink(ttlMinutesInput, labelInput = "", inviteTemplateInput = "") {
+    purgeAllExpired();
+    if (activeLinks.size >= MAX_ACTIVE_LINKS) return null;
+
+    const ttlMinutes = ALLOWED_TTL_MINUTES.has(ttlMinutesInput) ? ttlMinutesInput : DEFAULT_TTL_MINUTES;
+    const ttlMs = overrideTtlMs ?? ttlMinutes * 60 * 1000;
+    const label = String(labelInput || "").trim().slice(0, 60);
+    const inviteTemplate = String(inviteTemplateInput || "").trim().slice(0, 500);
+
+    const token = crypto.randomBytes(24).toString("base64url");
+    const csrf = crypto.randomBytes(16).toString("base64url");
+    const createdAt = Date.now();
+    const expiresAt = createdAt + ttlMs;
+
+    const timer = setTimeout(() => activeLinks.delete(token), ttlMs);
+    if (typeof timer.unref === "function") timer.unref();
+
+    const record = { token, csrf, ttlMinutes, label, inviteTemplate, createdAt, expiresAt, timer };
+    activeLinks.set(token, record);
+    return record;
+  }
+
+  function getValidLink(token) {
+    const session = activeLinks.get(token);
+    if (!session) return null;
+    if (Date.now() >= session.expiresAt) {
+      deleteLink(token);
+      return null;
+    }
+    return session;
+  }
+
+  function saveOrderInRam(item, variant, quantity, deliveryAddress, notes, linkLabel) {
+    purgeAllExpired();
+    if (storedOrders.size >= MAX_STORED_ORDERS) {
+      const oldestKey = storedOrders.keys().next().value;
+      if (oldestKey) deleteOrder(oldestKey);
+    }
+
+    const settings = loadSettings();
+    const unitPrice = parsePriceNumber(item);
+    const deliveryFee = Number(settings.deliveryFee || 0);
+    const total = unitPrice * quantity + deliveryFee;
+
+    const code = `PED-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+    const now = Date.now();
+    const expiresAt = now + orderTtlMs;
+    const createdUtc = new Date(now).toISOString().replace("T", " ").slice(0, 19) + " UTC";
+
+    const timer = setTimeout(() => storedOrders.delete(code), orderTtlMs);
+    if (typeof timer.unref === "function") timer.unref();
+
+    const order = {
+      code,
+      linkLabel,
+      itemId: item.id,
+      itemName: item.name,
+      itemPrice: item.price,
+      variant,
+      quantity,
+      deliveryFee,
+      deliveryFeeLabel: settings.deliveryFeeLabel || "Taxa de entrega",
+      deliveryFeeFormatted: formatBrl(deliveryFee),
+      total,
+      totalFormatted: formatBrl(total),
+      deliveryAddress,
+      notes,
+      createdUtc,
+      expiresAt,
+      timer,
+    };
+    storedOrders.set(code, order);
+    return order;
+  }
+
+  // Sessão do painel admin SEM tempo limite (permanece ativa até clicar em Sair ou encerrar o servidor)
+  function createAdminSession() {
+    const token = crypto.randomBytes(24).toString("base64url");
+    const csrf = crypto.randomBytes(16).toString("base64url");
+    adminSessions.set(token, { csrf, lastCreatedToken: "" });
+    return token;
+  }
+
+  const sweep = setInterval(purgeAllExpired, 30_000);
+  if (typeof sweep.unref === "function") sweep.unref();
+
+  const server = http.createServer(async (req, res) => {
+    const method = req.method || "GET";
+    const respHeaders = getResponseHeaders(req, publicUrlOverride);
+
+    if (!["GET", "HEAD", "POST"].includes(method)) {
+      res.writeHead(405, respHeaders);
+      res.end();
+      return;
+    }
+
+    const pathname = (req.url || "/").split("?")[0];
+
+    // Healthcheck leve para hospedagens em nuvem (Render, Railway, Fly.io)
+    if ((method === "GET" || method === "HEAD") && pathname === "/health") {
+      res.writeHead(200, { ...respHeaders, "Content-Type": "text/plain; charset=utf-8", "Content-Length": "2" });
+      res.end(method === "HEAD" ? undefined : "ok");
+      return;
+    }
+
+    if ((method === "GET" || method === "HEAD") && (pathname.startsWith("/assets/") || pathname === "/robots.txt")) {
+      serveStaticAsset(req, res, pathname, respHeaders);
+      return;
+    }
+
+    // Página de encomenda do cliente (somente com link válido gerado pelo admin)
+    const orderMatch = /^\/pedido\/([A-Za-z0-9_-]{20,64})$/.exec(pathname);
+    if (orderMatch) {
+      const token = orderMatch[1];
+      const session = getValidLink(token);
+      if (!session) {
+        sendHtml(res, 410, renderExpiredPage(), method);
+        return;
+      }
+
+      if (method === "GET" || method === "HEAD") {
+        sendHtml(res, 200, renderOrderPage(token, session), method, respHeaders);
+        return;
+      }
+
+      if (method === "POST") {
+        let params;
+        try {
+          params = await readFormBody(req);
+        } catch {
+          sendHtml(res, 413, renderOrderPage(token, session, "Dados enviados excedem o tamanho permitido."));
+          return;
+        }
+
+        const freshSession = getValidLink(token);
+        if (!freshSession) {
+          sendHtml(res, 410, renderExpiredPage());
+          return;
+        }
+
+        const csrf = params.get("csrf") || "";
+        if (!safeEqual(freshSession.csrf, csrf)) {
+          sendHtml(res, 403, renderOrderPage(token, freshSession, "Token de verificação inválido. Recarregue a página."));
+          return;
+        }
+
+        const productId = (params.get("product_id") || "").trim();
+        const variant = (params.get("variant") || "").trim().slice(0, 40);
+        const quantityRaw = (params.get("quantity") || "").trim();
+        const quantity = Number.parseInt(quantityRaw, 10);
+        const deliveryAddress = (params.get("delivery_address") || "").trim();
+        const notes = (params.get("notes") || "").trim().slice(0, 200);
+        const previous = { productId, variant, quantity: quantityRaw, deliveryAddress, notes };
+
+        const catalog = loadCatalog();
+        const selectedItem = catalog.find((item) => item.id === productId);
+        if (!selectedItem || !Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
+          sendHtml(res, 400, renderOrderPage(token, freshSession, "Selecione um item válido e quantidade entre 1 e 20.", previous), "GET", respHeaders);
+          return;
+        }
+
+        if (deliveryAddress.length < 5 || deliveryAddress.length > 300) {
+          sendHtml(
+            res,
+            400,
+            renderOrderPage(token, freshSession, "Informe um endereço de entrega válido (entre 5 e 300 caracteres).", previous),
+            "GET",
+            respHeaders
+          );
+          return;
+        }
+
+        const chosenVariant =
+          variant && Array.isArray(selectedItem.variants) && selectedItem.variants.includes(variant)
+            ? variant
+            : Array.isArray(selectedItem.variants) && selectedItem.variants.length > 0
+              ? selectedItem.variants[0]
+              : "";
+
+        const linkLabel = freshSession.label;
+        deleteLink(token);
+
+        const order = saveOrderInRam(selectedItem, chosenVariant, quantity, deliveryAddress, notes, linkLabel);
+        sendHtml(res, 200, renderOrderConfirmedPage(order), "GET", respHeaders);
+        return;
+      }
+    }
+
+    // Configuração inicial da chave pessoal (apenas quando ainda não existe chave salva)
+    if (pathname === "/admin/configurar" && method === "POST") {
+      if (hasConfiguredAdminKey()) {
+        res.writeHead(303, { ...PRIVACY_HEADERS, Location: "/admin" });
+        res.end();
+        return;
+      }
+
+      let params;
+      try {
+        params = await readFormBody(req);
+      } catch {
+        sendHtml(res, 413, renderAdminSetupPage("Requisição muito grande."));
+        return;
+      }
+
+      const newKey = (params.get("new_key") || "").trim();
+      const confirmKey = (params.get("confirm_key") || "").trim();
+      if (newKey.length < 4 || newKey.length > 128) {
+        sendHtml(res, 400, renderAdminSetupPage("A chave deve ter entre 4 e 128 caracteres."));
+        return;
+      }
+      if (!safeEqual(newKey, confirmKey)) {
+        sendHtml(res, 400, renderAdminSetupPage("As duas chaves digitadas não conferem."));
+        return;
+      }
+
+      savePersonalAdminKey(newKey);
+      const adminToken = createAdminSession();
+      res.writeHead(303, { ...PRIVACY_HEADERS, Location: `/admin/${adminToken}` });
+      res.end();
+      return;
+    }
+
+    // Entrada do Admin: /admin (configuração inicial ou login com chave pessoal)
+    if (pathname === "/admin") {
+      if (!hasConfiguredAdminKey()) {
+        sendHtml(res, 200, renderAdminSetupPage(), method, respHeaders);
+        return;
+      }
+
+      if (method === "GET" || method === "HEAD") {
+        sendHtml(res, 200, renderAdminLoginPage(), method, respHeaders);
+        return;
+      }
+
+      if (method === "POST") {
+        let params;
+        try {
+          params = await readFormBody(req);
+        } catch {
+          sendHtml(res, 413, renderAdminLoginPage("Requisição muito grande."));
+          return;
+        }
+        const providedKey = (params.get("admin_key") || "").trim();
+        if (!verifyAdminLoginKey(providedKey)) {
+          sendHtml(res, 403, renderAdminLoginPage("Chave de acesso inválida."));
+          return;
+        }
+        const adminToken = createAdminSession();
+        res.writeHead(303, { ...PRIVACY_HEADERS, Location: `/admin/${adminToken}` });
+        res.end();
+        return;
+      }
+    }
+
+    // Painel autenticado do Admin (sem limite de tempo): /admin/<token>[/<acao>]
+    const adminMatch = /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(gerar-link|revogar-link|apagar-pedido|limpar-pedidos|sair))?$/.exec(pathname);
+    if (adminMatch) {
+      const adminToken = adminMatch[1];
+      const action = adminMatch[2] || "";
+      const adminSession = adminSessions.get(adminToken);
+      if (!adminSession) {
+        sendHtml(res, 403, renderAdminLoginPage("Sessão encerrada. Entre novamente com sua chave."), method);
+        return;
+      }
+
+      if (!action && (method === "GET" || method === "HEAD")) {
+        purgeAllExpired();
+        const linksList = [...activeLinks.values()].reverse();
+        const ordersList = [...storedOrders.values()].reverse();
+        const publicOrigin = getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride);
+        const lastToken = adminSession.lastCreatedToken;
+        adminSession.lastCreatedToken = "";
+        sendHtml(
+          res,
+          200,
+          renderAdminDashboard(adminToken, adminSession, linksList, ordersList, publicOrigin, lastToken),
+          method,
+          respHeaders
+        );
+        return;
+      }
+
+      if (action && method === "POST") {
+        let params;
+        try {
+          params = await readFormBody(req);
+        } catch {
+          res.writeHead(413, PRIVACY_HEADERS);
+          res.end();
+          return;
+        }
+        if (!safeEqual(adminSession.csrf, params.get("csrf") || "")) {
+          sendHtml(res, 403, renderAdminLoginPage("Token CSRF inválido."));
+          return;
+        }
+
+        if (action === "gerar-link") {
+          const ttlMin = Number.parseInt(params.get("ttl_minutes") || String(DEFAULT_TTL_MINUTES), 10);
+          const label = params.get("link_label") || "";
+          const inviteTemplate = params.get("invite_template") || "";
+          const created = createEphemeralLink(ttlMin, label, inviteTemplate);
+          if (created) {
+            adminSession.lastCreatedToken = created.token;
+          }
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
+          res.end();
+          return;
+        }
+
+        if (action === "revogar-link") {
+          const tokenToRevoke = (params.get("token") || "").trim();
+          deleteLink(tokenToRevoke);
+          res.writeHead(303, { ...PRIVACY_HEADERS, Location: `/admin/${adminToken}` });
+          res.end();
+          return;
+        }
+
+        if (action === "apagar-pedido") {
+          const code = (params.get("order_code") || "").trim();
+          deleteOrder(code);
+          res.writeHead(303, { ...PRIVACY_HEADERS, Location: `/admin/${adminToken}` });
+          res.end();
+          return;
+        }
+
+        if (action === "limpar-pedidos") {
+          for (const code of [...storedOrders.keys()]) {
+            deleteOrder(code);
+          }
+          res.writeHead(303, { ...PRIVACY_HEADERS, Location: `/admin/${adminToken}` });
+          res.end();
+          return;
+        }
+
+        if (action === "sair") {
+          adminSessions.delete(adminToken);
+          res.writeHead(303, { ...PRIVACY_HEADERS, Location: "/admin" });
+          res.end();
+          return;
+        }
+      }
+    }
+
+    sendHtml(res, 404, renderNotFoundPage(), method);
+  });
+
+  server.hasConfiguredAdminKey = hasConfiguredAdminKey;
+  server.on("close", () => {
+    clearInterval(sweep);
+    for (const token of [...activeLinks.keys()]) deleteLink(token);
+    for (const code of [...storedOrders.keys()]) deleteOrder(code);
+    adminSessions.clear();
+  });
+
+  return server;
+}
+
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase();
+if (isDirectRun) {
+  const server = createAppServer();
+  server.listen(PORT, HOST, () => {
+    console.log(`App Natal ativo em http://${HOST}:${PORT}/admin (somente loopback).`);
+    if (server.hasConfiguredAdminKey()) {
+      console.log("Use a sua chave pessoal criada para entrar (sessao admin sem limite de tempo).");
+    } else {
+      console.log("Primeira execucao: abra o App Natal e crie a sua chave pessoal na tela inicial.");
+    }
+  });
+}
