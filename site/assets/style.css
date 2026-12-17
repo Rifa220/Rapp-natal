@@ -483,6 +483,37 @@ h2 {
   padding: 0.65rem 0.9rem;
 }
 
+.inline-tags {
+  padding-left: 0;
+  margin-top: 0.45rem;
+}
+
+.inline-editor {
+  margin-top: 0.75rem;
+  background: rgba(9, 11, 15, 0.5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.6rem 0.85rem;
+}
+
+.inline-editor summary {
+  cursor: pointer;
+  font-size: 0.83rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.compact-form {
+  margin-top: 0.85rem;
+  gap: 0.85rem;
+}
+
+.panel-divider {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 1.5rem 0;
+}
+
 .form-row {
   display: flex;
   flex-direction: column;

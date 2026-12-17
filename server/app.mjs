@@ -47,12 +47,21 @@ const PRIVACY_HEADERS = {
   Pragma: "no-cache",
 };
 
-function loadCatalog() {
-  const raw = fs.readFileSync(CATALOG_PATH, "utf8");
-  return JSON.parse(raw);
+function loadCatalog(catalogPath = CATALOG_PATH) {
+  try {
+    const raw = fs.readFileSync(catalogPath, "utf8");
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
 }
 
-function loadSettings() {
+function saveCatalogFile(items, catalogPath = CATALOG_PATH) {
+  fs.writeFileSync(catalogPath, JSON.stringify(items, null, 2) + "\n", "utf8");
+}
+
+function loadSettings(settingsPath = SETTINGS_PATH) {
   const defaults = {
     appName: "App Natal",
     deliveryFee: 0,
@@ -60,12 +69,35 @@ function loadSettings() {
     defaultInviteTemplate:
       "Olá, {nome}!\n\nSeu link exclusivo para fazer a encomenda já está disponível:\n{link}\n\nEste convite é pessoal, de uso único e válido por {tempo}.",
   };
-  if (!fs.existsSync(SETTINGS_PATH)) return defaults;
+  if (!fs.existsSync(settingsPath)) return defaults;
   try {
-    return { ...defaults, ...JSON.parse(fs.readFileSync(SETTINGS_PATH, "utf8")) };
+    return { ...defaults, ...JSON.parse(fs.readFileSync(settingsPath, "utf8")) };
   } catch {
     return defaults;
   }
+}
+
+function saveSettingsFile(settings, settingsPath = SETTINGS_PATH) {
+  fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n", "utf8");
+}
+
+function parseMoneyInput(raw) {
+  const cleaned = String(raw || "").trim().replace(/[^\d,.-]/g, "");
+  if (!cleaned) return Number.NaN;
+  const normalized = cleaned.includes(",")
+    ? cleaned.replace(/\./g, "").replace(",", ".")
+    : cleaned;
+  const val = Number.parseFloat(normalized);
+  return Number.isFinite(val) && val >= 0 && val <= 999999 ? Math.round(val * 100) / 100 : Number.NaN;
+}
+
+function parseVariantsInput(raw) {
+  return [...new Set(
+    String(raw || "")
+      .split(",")
+      .map((s) => s.trim().slice(0, 30))
+      .filter(Boolean)
+  )].slice(0, 12);
 }
 
 function parsePriceNumber(item) {
@@ -79,6 +111,10 @@ function parsePriceNumber(item) {
 
 function formatBrl(value) {
   return `R$ ${Number(value).toFixed(2).replace(".", ",")}`;
+}
+
+function formatDecimalInput(value) {
+  return Number(value || 0).toFixed(2).replace(".", ",");
 }
 
 function escapeHtml(value) {
@@ -247,8 +283,8 @@ function formatDurationLabel(minutes) {
   return minutes === 1 ? "1 minuto" : `${minutes} minutos`;
 }
 
-function buildInviteMessage(clientName, fullUrl, ttlMinutes, customTemplate = "") {
-  const settings = loadSettings();
+function buildInviteMessage(clientName, fullUrl, ttlMinutes, customTemplate = "", settingsObj = null) {
+  const settings = settingsObj || loadSettings();
   const durationText = formatDurationLabel(ttlMinutes);
   const template = (customTemplate || settings.defaultInviteTemplate || "").trim();
 
@@ -278,7 +314,17 @@ function buildInviteMessage(clientName, fullUrl, ttlMinutes, customTemplate = ""
   ].join("\n");
 }
 
-function renderAdminDashboard(adminToken, adminSession, activeLinksList, ordersList, publicOrigin, lastCreatedToken = "") {
+function renderAdminDashboard(
+  adminToken,
+  adminSession,
+  activeLinksList,
+  ordersList,
+  catalogList,
+  settingsObj,
+  publicOrigin,
+  lastCreatedToken = "",
+  flash = null
+) {
   const basePath = `/admin/${adminToken}`;
 
   const headerRight = `
@@ -288,6 +334,11 @@ function renderAdminDashboard(adminToken, adminSession, activeLinksList, ordersL
       <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
       <button class="button sm" type="submit">Sair</button>
     </form>`;
+
+  const flashBanner =
+    flash && flash.message
+      ? `<div class="alert ${flash.type === "error" ? "alert-error" : "alert-success"}" role="status">${escapeHtml(flash.message)}</div>`
+      : "";
 
   const newestLink = lastCreatedToken
     ? activeLinksList.find((item) => item.token === lastCreatedToken)
@@ -300,7 +351,8 @@ function renderAdminDashboard(adminToken, adminSession, activeLinksList, ordersL
           newestLink.label,
           newestUrl,
           newestLink.ttlMinutes,
-          newestLink.inviteTemplate
+          newestLink.inviteTemplate,
+          settingsObj
         );
         return `<div class="alert alert-success">
         <strong>Convite pronto para copiar e enviar (expira em ${formatRemaining(newestLink.expiresAt - Date.now())}):</strong>
@@ -318,7 +370,7 @@ function renderAdminDashboard(adminToken, adminSession, activeLinksList, ordersL
       : activeLinksList
           .map((link) => {
             const fullUrl = `${publicOrigin}/pedido/${link.token}`;
-            const inviteText = buildInviteMessage(link.label, fullUrl, link.ttlMinutes, link.inviteTemplate);
+            const inviteText = buildInviteMessage(link.label, fullUrl, link.ttlMinutes, link.inviteTemplate, settingsObj);
             const labelBadge = link.label
               ? `<span class="badge badge-neutral">${escapeHtml(link.label)}</span>`
               : "";
@@ -400,9 +452,65 @@ function renderAdminDashboard(adminToken, adminSession, activeLinksList, ordersL
         </form>`
       : "";
 
+  const catalogAdminHtml =
+    catalogList.length === 0
+      ? `<div class="empty-state">Nenhum produto cadastrado. Adicione pelo menos 1 produto ao lado.</div>`
+      : catalogList
+          .map((item) => {
+            const variantsText = Array.isArray(item.variants) ? item.variants.join(", ") : "";
+            const variantsPills =
+              Array.isArray(item.variants) && item.variants.length > 0
+                ? `<div class="variant-tags inline-tags">${item.variants.map((v) => `<span class="variant-tag">${escapeHtml(v)}</span>`).join("")}</div>`
+                : "";
+            return `
+            <article class="item-card">
+              <div class="item-card-head">
+                <strong>${escapeHtml(item.name)}</strong>
+                <span class="price">${escapeHtml(item.price)}</span>
+              </div>
+              <p class="muted-small">${escapeHtml(item.description || "Sem descrição")}</p>
+              ${variantsPills}
+              <details class="inline-editor">
+                <summary>Editar produto</summary>
+                <form class="order-form compact-form" method="POST" action="${escapeHtml(basePath)}/editar-produto">
+                  <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+                  <input type="hidden" name="product_id" value="${escapeHtml(item.id)}">
+                  <div class="inline-pair">
+                    <div class="form-row">
+                      <label>Nome</label>
+                      <input name="name" type="text" maxlength="80" value="${escapeHtml(item.name)}" required>
+                    </div>
+                    <div class="form-row">
+                      <label>Preço (R$)</label>
+                      <input name="price" type="text" maxlength="15" value="${escapeHtml(formatDecimalInput(parsePriceNumber(item)))}" required>
+                    </div>
+                  </div>
+                  <div class="form-row">
+                    <label>Descrição</label>
+                    <input name="description" type="text" maxlength="180" value="${escapeHtml(item.description || "")}">
+                  </div>
+                  <div class="form-row">
+                    <label>Variações (separadas por vírgula)</label>
+                    <input name="variants" type="text" maxlength="180" value="${escapeHtml(variantsText)}" placeholder="Ex.: P, M, G">
+                  </div>
+                  <button class="button sm primary" type="submit">Salvar alterações</button>
+                </form>
+              </details>
+              <div class="card-actions">
+                <form method="POST" action="${escapeHtml(basePath)}/remover-produto">
+                  <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+                  <input type="hidden" name="product_id" value="${escapeHtml(item.id)}">
+                  <button class="button sm danger" type="submit">Remover</button>
+                </form>
+              </div>
+            </article>`;
+          })
+          .join("");
+
   return renderLayout(
     "App Natal · Painel",
-    `<section class="stats-grid" aria-label="Resumo">
+    `${flashBanner}
+    <section class="stats-grid" aria-label="Resumo">
       <div class="stat-card">
         <span class="stat-label">Links ativos</span>
         <span class="stat-value accent">${activeLinksList.length}</span>
@@ -412,8 +520,8 @@ function renderAdminDashboard(adminToken, adminSession, activeLinksList, ordersL
         <span class="stat-value">${ordersList.length}</span>
       </div>
       <div class="stat-card">
-        <span class="stat-label">Sessão Admin</span>
-        <span class="stat-value">Sem limite</span>
+        <span class="stat-label">Produtos · Entrega</span>
+        <span class="stat-value">${catalogList.length} · ${escapeHtml(formatBrl(settingsObj.deliveryFee))}</span>
       </div>
     </section>
 
@@ -447,10 +555,10 @@ function renderAdminDashboard(adminToken, adminSession, activeLinksList, ordersL
         </div>
 
         <details class="invite-editor">
-          <summary>Personalizar texto do convite (opcional)</summary>
+          <summary>Personalizar texto deste convite (opcional)</summary>
           <div class="form-row">
             <label for="invite_template">Use <code>{nome}</code>, <code>{link}</code> e <code>{tempo}</code></label>
-            <textarea id="invite_template" name="invite_template" rows="4" maxlength="500">${escapeHtml(loadSettings().defaultInviteTemplate)}</textarea>
+            <textarea id="invite_template" name="invite_template" rows="4" maxlength="500">${escapeHtml(settingsObj.defaultInviteTemplate)}</textarea>
           </div>
         </details>
       </form>
@@ -481,14 +589,78 @@ function renderAdminDashboard(adminToken, adminSession, activeLinksList, ordersL
           ${ordersHtml}
         </div>
       </section>
+    </div>
+
+    <div class="admin-columns">
+      <section class="panel">
+        <div class="panel-head">
+          <div class="section-heading">
+            <h2>Catálogo de produtos</h2>
+            <span class="count-pill">${catalogList.length}</span>
+          </div>
+        </div>
+        <div class="stack-list">
+          ${catalogAdminHtml}
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Adicionar produto</h2>
+        </div>
+        <form class="order-form compact-form" method="POST" action="${escapeHtml(basePath)}/adicionar-produto">
+          <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+          <div class="inline-pair">
+            <div class="form-row">
+              <label for="prod_name">Nome do produto</label>
+              <input id="prod_name" name="name" type="text" maxlength="80" placeholder="Ex.: Kit Especial" required>
+            </div>
+            <div class="form-row">
+              <label for="prod_price">Preço (R$)</label>
+              <input id="prod_price" name="price" type="text" maxlength="15" placeholder="49,90" required>
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="prod_desc">Descrição curta</label>
+            <input id="prod_desc" name="description" type="text" maxlength="180" placeholder="Detalhes rápidos do produto...">
+          </div>
+          <div class="form-row">
+            <label for="prod_variants">Variações (opcional, separadas por vírgula)</label>
+            <input id="prod_variants" name="variants" type="text" maxlength="180" placeholder="Ex.: P, M, G">
+          </div>
+          <button class="button primary" type="submit">Adicionar ao catálogo</button>
+        </form>
+
+        <hr class="panel-divider">
+
+        <div class="panel-head">
+          <h2>Taxa de entrega e convite padrão</h2>
+        </div>
+        <form class="order-form compact-form" method="POST" action="${escapeHtml(basePath)}/salvar-config">
+          <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+          <div class="inline-pair">
+            <div class="form-row">
+              <label for="cfg_fee_label">Rótulo da taxa</label>
+              <input id="cfg_fee_label" name="delivery_fee_label" type="text" maxlength="40" value="${escapeHtml(settingsObj.deliveryFeeLabel)}" required>
+            </div>
+            <div class="form-row">
+              <label for="cfg_fee">Valor (R$, 0 = grátis)</label>
+              <input id="cfg_fee" name="delivery_fee" type="text" maxlength="15" value="${escapeHtml(formatDecimalInput(settingsObj.deliveryFee))}" required>
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="cfg_invite">Texto padrão do convite (<code>{nome}</code>, <code>{link}</code>, <code>{tempo}</code>)</label>
+            <textarea id="cfg_invite" name="default_invite_template" rows="4" maxlength="500" required>${escapeHtml(settingsObj.defaultInviteTemplate)}</textarea>
+          </div>
+          <button class="button" type="submit">Salvar configurações</button>
+        </form>
+      </section>
     </div>`,
     { headerLabel: "App Natal", headerRightHtml: headerRight, wide: true }
   );
 }
 
-function renderOrderPage(token, session, errorMsg = "", previous = {}) {
-  const catalog = loadCatalog();
-  const settings = loadSettings();
+function renderOrderPage(token, session, catalog, settings, errorMsg = "", previous = {}) {
   const remainingMs = Math.max(0, session.expiresAt - Date.now());
   const entryPath = `/pedido/${token}`;
   const selectedId = previous.productId || (catalog[0] ? catalog[0].id : "");
@@ -749,10 +921,31 @@ function serveStaticAsset(req, res, pathname, baseHeaders = PRIVACY_HEADERS) {
 
 export function createAppServer(options = {}) {
   const keyFilePath = options.keyFilePath || DEFAULT_KEY_FILE;
+  const catalogPath = options.catalogPath || CATALOG_PATH;
+  const settingsPath = options.settingsPath || SETTINGS_PATH;
   const fixedPlainKey = options.adminKey || process.env.ADMIN_KEY || null;
   const publicUrlOverride = (options.publicUrl ?? ENV_PUBLIC_URL).trim().replace(/\/+$/, "");
   const overrideTtlMs = options.overrideTtlMs ? Number(options.overrideTtlMs) : null;
   const orderTtlMs = Number(options.orderTtlMs ?? ORDER_TTL_MS);
+
+  let catalogItems = loadCatalog(catalogPath);
+  let appSettings = loadSettings(settingsPath);
+
+  function persistCatalog() {
+    try {
+      saveCatalogFile(catalogItems, catalogPath);
+    } catch {
+      // Mantém em memória caso o ambiente seja somente leitura
+    }
+  }
+
+  function persistSettings() {
+    try {
+      saveSettingsFile(appSettings, settingsPath);
+    } catch {
+      // Mantém em memória caso o ambiente seja somente leitura
+    }
+  }
 
   const activeLinks = new Map();
   const storedOrders = new Map();
@@ -849,7 +1042,7 @@ export function createAppServer(options = {}) {
       if (oldestKey) deleteOrder(oldestKey);
     }
 
-    const settings = loadSettings();
+    const settings = appSettings;
     const unitPrice = parsePriceNumber(item);
     const deliveryFee = Number(settings.deliveryFee || 0);
     const total = unitPrice * quantity + deliveryFee;
@@ -889,7 +1082,7 @@ export function createAppServer(options = {}) {
   function createAdminSession() {
     const token = crypto.randomBytes(24).toString("base64url");
     const csrf = crypto.randomBytes(16).toString("base64url");
-    adminSessions.set(token, { csrf, lastCreatedToken: "" });
+    adminSessions.set(token, { csrf, lastCreatedToken: "", flash: null });
     return token;
   }
 
@@ -931,7 +1124,7 @@ export function createAppServer(options = {}) {
       }
 
       if (method === "GET" || method === "HEAD") {
-        sendHtml(res, 200, renderOrderPage(token, session), method, respHeaders);
+        sendHtml(res, 200, renderOrderPage(token, session, catalogItems, appSettings), method, respHeaders);
         return;
       }
 
@@ -940,19 +1133,31 @@ export function createAppServer(options = {}) {
         try {
           params = await readFormBody(req);
         } catch {
-          sendHtml(res, 413, renderOrderPage(token, session, "Dados enviados excedem o tamanho permitido."));
+          sendHtml(
+            res,
+            413,
+            renderOrderPage(token, session, catalogItems, appSettings, "Dados enviados excedem o tamanho permitido."),
+            "GET",
+            respHeaders
+          );
           return;
         }
 
         const freshSession = getValidLink(token);
         if (!freshSession) {
-          sendHtml(res, 410, renderExpiredPage());
+          sendHtml(res, 410, renderExpiredPage(), "GET", respHeaders);
           return;
         }
 
         const csrf = params.get("csrf") || "";
         if (!safeEqual(freshSession.csrf, csrf)) {
-          sendHtml(res, 403, renderOrderPage(token, freshSession, "Token de verificação inválido. Recarregue a página."));
+          sendHtml(
+            res,
+            403,
+            renderOrderPage(token, freshSession, catalogItems, appSettings, "Token de verificação inválido. Recarregue a página."),
+            "GET",
+            respHeaders
+          );
           return;
         }
 
@@ -964,10 +1169,15 @@ export function createAppServer(options = {}) {
         const notes = (params.get("notes") || "").trim().slice(0, 200);
         const previous = { productId, variant, quantity: quantityRaw, deliveryAddress, notes };
 
-        const catalog = loadCatalog();
-        const selectedItem = catalog.find((item) => item.id === productId);
+        const selectedItem = catalogItems.find((item) => item.id === productId);
         if (!selectedItem || !Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
-          sendHtml(res, 400, renderOrderPage(token, freshSession, "Selecione um item válido e quantidade entre 1 e 20.", previous), "GET", respHeaders);
+          sendHtml(
+            res,
+            400,
+            renderOrderPage(token, freshSession, catalogItems, appSettings, "Selecione um item válido e quantidade entre 1 e 20.", previous),
+            "GET",
+            respHeaders
+          );
           return;
         }
 
@@ -975,7 +1185,14 @@ export function createAppServer(options = {}) {
           sendHtml(
             res,
             400,
-            renderOrderPage(token, freshSession, "Informe um endereço de entrega válido (entre 5 e 300 caracteres).", previous),
+            renderOrderPage(
+              token,
+              freshSession,
+              catalogItems,
+              appSettings,
+              "Informe um endereço de entrega válido (entre 5 e 300 caracteres).",
+              previous
+            ),
             "GET",
             respHeaders
           );
@@ -1065,13 +1282,16 @@ export function createAppServer(options = {}) {
     }
 
     // Painel autenticado do Admin (sem limite de tempo): /admin/<token>[/<acao>]
-    const adminMatch = /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(gerar-link|revogar-link|apagar-pedido|limpar-pedidos|sair))?$/.exec(pathname);
+    const adminMatch =
+      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(gerar-link|revogar-link|apagar-pedido|limpar-pedidos|adicionar-produto|editar-produto|remover-produto|salvar-config|sair))?$/.exec(
+        pathname
+      );
     if (adminMatch) {
       const adminToken = adminMatch[1];
       const action = adminMatch[2] || "";
       const adminSession = adminSessions.get(adminToken);
       if (!adminSession) {
-        sendHtml(res, 403, renderAdminLoginPage("Sessão encerrada. Entre novamente com sua chave."), method);
+        sendHtml(res, 403, renderAdminLoginPage("Sessão encerrada. Entre novamente com sua chave."), method, respHeaders);
         return;
       }
 
@@ -1081,11 +1301,23 @@ export function createAppServer(options = {}) {
         const ordersList = [...storedOrders.values()].reverse();
         const publicOrigin = getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride);
         const lastToken = adminSession.lastCreatedToken;
+        const flash = adminSession.flash;
         adminSession.lastCreatedToken = "";
+        adminSession.flash = null;
         sendHtml(
           res,
           200,
-          renderAdminDashboard(adminToken, adminSession, linksList, ordersList, publicOrigin, lastToken),
+          renderAdminDashboard(
+            adminToken,
+            adminSession,
+            linksList,
+            ordersList,
+            catalogItems,
+            appSettings,
+            publicOrigin,
+            lastToken,
+            flash
+          ),
           method,
           respHeaders
         );
@@ -1097,12 +1329,12 @@ export function createAppServer(options = {}) {
         try {
           params = await readFormBody(req);
         } catch {
-          res.writeHead(413, PRIVACY_HEADERS);
+          res.writeHead(413, respHeaders);
           res.end();
           return;
         }
         if (!safeEqual(adminSession.csrf, params.get("csrf") || "")) {
-          sendHtml(res, 403, renderAdminLoginPage("Token CSRF inválido."));
+          sendHtml(res, 403, renderAdminLoginPage("Token CSRF inválido."), "GET", respHeaders);
           return;
         }
 
@@ -1122,7 +1354,8 @@ export function createAppServer(options = {}) {
         if (action === "revogar-link") {
           const tokenToRevoke = (params.get("token") || "").trim();
           deleteLink(tokenToRevoke);
-          res.writeHead(303, { ...PRIVACY_HEADERS, Location: `/admin/${adminToken}` });
+          adminSession.flash = { type: "ok", message: "Link removido imediatamente." };
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
           res.end();
           return;
         }
@@ -1130,7 +1363,8 @@ export function createAppServer(options = {}) {
         if (action === "apagar-pedido") {
           const code = (params.get("order_code") || "").trim();
           deleteOrder(code);
-          res.writeHead(303, { ...PRIVACY_HEADERS, Location: `/admin/${adminToken}` });
+          adminSession.flash = { type: "ok", message: `Encomenda ${code} apagada da RAM.` };
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
           res.end();
           return;
         }
@@ -1139,14 +1373,107 @@ export function createAppServer(options = {}) {
           for (const code of [...storedOrders.keys()]) {
             deleteOrder(code);
           }
-          res.writeHead(303, { ...PRIVACY_HEADERS, Location: `/admin/${adminToken}` });
+          adminSession.flash = { type: "ok", message: "Todas as encomendas foram apagadas da RAM." };
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
+          res.end();
+          return;
+        }
+
+        if (action === "adicionar-produto") {
+          const name = (params.get("name") || "").trim().slice(0, 80);
+          const priceValue = parseMoneyInput(params.get("price"));
+          const description = (params.get("description") || "").trim().slice(0, 180);
+          const variants = parseVariantsInput(params.get("variants"));
+
+          if (name.length < 2 || Number.isNaN(priceValue)) {
+            adminSession.flash = { type: "error", message: "Informe um nome válido e um preço numérico (ex.: 49,90)." };
+          } else if (catalogItems.length >= 100) {
+            adminSession.flash = { type: "error", message: "Limite máximo de 100 produtos atingido." };
+          } else {
+            const newItem = {
+              id: `item-${crypto.randomBytes(4).toString("hex")}`,
+              name,
+              description,
+              priceValue,
+              price: formatBrl(priceValue),
+              variants,
+            };
+            catalogItems = [...catalogItems, newItem];
+            persistCatalog();
+            adminSession.flash = { type: "ok", message: `Produto "${name}" adicionado ao catálogo.` };
+          }
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
+          res.end();
+          return;
+        }
+
+        if (action === "editar-produto") {
+          const productId = (params.get("product_id") || "").trim();
+          const name = (params.get("name") || "").trim().slice(0, 80);
+          const priceValue = parseMoneyInput(params.get("price"));
+          const description = (params.get("description") || "").trim().slice(0, 180);
+          const variants = parseVariantsInput(params.get("variants"));
+
+          const idx = catalogItems.findIndex((item) => item.id === productId);
+          if (idx === -1) {
+            adminSession.flash = { type: "error", message: "Produto não encontrado." };
+          } else if (name.length < 2 || Number.isNaN(priceValue)) {
+            adminSession.flash = { type: "error", message: "Nome ou preço inválido ao editar produto." };
+          } else {
+            catalogItems[idx] = {
+              ...catalogItems[idx],
+              name,
+              description,
+              priceValue,
+              price: formatBrl(priceValue),
+              variants,
+            };
+            persistCatalog();
+            adminSession.flash = { type: "ok", message: `Produto "${name}" atualizado.` };
+          }
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
+          res.end();
+          return;
+        }
+
+        if (action === "remover-produto") {
+          const productId = (params.get("product_id") || "").trim();
+          const before = catalogItems.length;
+          catalogItems = catalogItems.filter((item) => item.id !== productId);
+          if (catalogItems.length < before) {
+            persistCatalog();
+            adminSession.flash = { type: "ok", message: "Produto removido do catálogo." };
+          }
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
+          res.end();
+          return;
+        }
+
+        if (action === "salvar-config") {
+          const feeLabel = (params.get("delivery_fee_label") || "").trim().slice(0, 40) || "Taxa de entrega";
+          const deliveryFee = parseMoneyInput(params.get("delivery_fee"));
+          const defaultInviteTemplate = (params.get("default_invite_template") || "").trim().slice(0, 500);
+
+          if (Number.isNaN(deliveryFee) || defaultInviteTemplate.length < 5) {
+            adminSession.flash = { type: "error", message: "Informe um valor de taxa válido (0 ou maior) e um texto de convite." };
+          } else {
+            appSettings = {
+              ...appSettings,
+              deliveryFee,
+              deliveryFeeLabel: feeLabel,
+              defaultInviteTemplate,
+            };
+            persistSettings();
+            adminSession.flash = { type: "ok", message: "Configurações de entrega e convite padrão salvas." };
+          }
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
           res.end();
           return;
         }
 
         if (action === "sair") {
           adminSessions.delete(adminToken);
-          res.writeHead(303, { ...PRIVACY_HEADERS, Location: "/admin" });
+          res.writeHead(303, { ...respHeaders, Location: "/admin" });
           res.end();
           return;
         }
