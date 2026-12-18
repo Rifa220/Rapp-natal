@@ -354,7 +354,56 @@ function buildOrderWhatsAppMessage(order) {
   return lines.join("\n");
 }
 
-function renderAdminDashboard(
+function renderAdminShell(adminToken, adminSession, activeTab, counts, contentHtml, flash = null) {
+  const basePath = `/admin/${adminToken}`;
+  const currentHref = activeTab === "links" ? basePath : `${basePath}/${activeTab}`;
+
+  const headerRight = `
+    <span class="badge"><span class="status-dot" aria-hidden="true"></span>Sessão ativa</span>
+    <a class="button sm" href="${escapeHtml(currentHref)}">Atualizar</a>
+    <form method="POST" action="${escapeHtml(basePath)}/sair">
+      <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+      <button class="button sm" type="submit">Sair</button>
+    </form>`;
+
+  const navItems = [
+    { id: "links", label: "Links", href: basePath, count: counts.links },
+    { id: "encomendas", label: "Encomendas", href: `${basePath}/encomendas`, count: counts.orders },
+    { id: "produtos", label: "Produtos", href: `${basePath}/produtos`, count: counts.products },
+    { id: "config", label: "Configurações", href: `${basePath}/config`, count: null },
+  ];
+
+  const navHtml = `
+    <nav class="admin-tabs" aria-label="Seções do painel">
+      ${navItems
+        .map((tab) => {
+          const isActive = tab.id === activeTab;
+          const badge = tab.count !== null ? `<span class="tab-count">${escapeHtml(tab.count)}</span>` : "";
+          return `<a class="admin-tab${isActive ? " active" : ""}" href="${escapeHtml(tab.href)}"${isActive ? ' aria-current="page"' : ""}>${escapeHtml(tab.label)}${badge}</a>`;
+        })
+        .join("")}
+    </nav>`;
+
+  const flashBanner =
+    flash && flash.message
+      ? `<div class="alert ${flash.type === "error" ? "alert-error" : "alert-success"}" role="status">${escapeHtml(flash.message)}</div>`
+      : "";
+
+  const pageTitleMap = {
+    links: "App Natal · Links",
+    encomendas: "App Natal · Encomendas",
+    produtos: "App Natal · Produtos",
+    config: "App Natal · Configurações",
+  };
+
+  return renderLayout(
+    pageTitleMap[activeTab] || "App Natal · Painel",
+    `${navHtml}${flashBanner}${contentHtml}`,
+    { headerLabel: "App Natal", headerRightHtml: headerRight, wide: true }
+  );
+}
+
+function renderAdminLinksPage(
   adminToken,
   adminSession,
   activeLinksList,
@@ -363,27 +412,10 @@ function renderAdminDashboard(
   settingsObj,
   publicOrigin,
   lastCreatedToken = "",
-  flash = null,
-  statusFilter = ""
+  flash = null
 ) {
   const basePath = `/admin/${adminToken}`;
   const totalRevenue = ordersList.reduce((acc, o) => acc + Number(o.total || 0), 0);
-  const filteredOrders = statusFilter
-    ? ordersList.filter((o) => o.status === statusFilter)
-    : ordersList;
-
-  const headerRight = `
-    <span class="badge"><span class="status-dot" aria-hidden="true"></span>Sessão ativa</span>
-    <a class="button sm" href="${escapeHtml(basePath)}">Atualizar</a>
-    <form method="POST" action="${escapeHtml(basePath)}/sair">
-      <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
-      <button class="button sm" type="submit">Sair</button>
-    </form>`;
-
-  const flashBanner =
-    flash && flash.message
-      ? `<div class="alert ${flash.type === "error" ? "alert-error" : "alert-success"}" role="status">${escapeHtml(flash.message)}</div>`
-      : "";
 
   const newestLink = lastCreatedToken
     ? activeLinksList.find((item) => item.token === lastCreatedToken)
@@ -458,13 +490,117 @@ function renderAdminDashboard(
           })
           .join("");
 
+  const body = `
+    <section class="stats-grid" aria-label="Resumo">
+      <div class="stat-card">
+        <span class="stat-label">Links ativos</span>
+        <span class="stat-value accent">${activeLinksList.length}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Encomendas em RAM</span>
+        <span class="stat-value">${ordersList.length}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Faturamento em RAM</span>
+        <span class="stat-value accent">${escapeHtml(formatBrl(totalRevenue))}</span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h1>Gerar link de encomenda</h1>
+      <p class="lead-small">
+        Defina o prazo e gere um link exclusivo de uso único. Ele se apaga sozinho ao vencer o tempo ou após o envio.
+      </p>
+
+      ${newLinkBanner}
+
+      <form class="generator-form-wrap" method="POST" action="${escapeHtml(basePath)}/gerar-link">
+        <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+        <div class="generator-form generator-form-custom">
+          <div class="form-row">
+            <label for="ttl_minutes">Tempo rápido</label>
+            <select id="ttl_minutes" name="ttl_minutes">
+              <option value="1">1 minuto</option>
+              <option value="2" selected>2 minutos</option>
+              <option value="5">5 minutos</option>
+              <option value="10">10 minutos</option>
+              <option value="15">15 minutos</option>
+              <option value="30">30 minutos</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="custom_minutes">Ou min. (1–180)</label>
+            <input id="custom_minutes" name="custom_minutes" type="number" min="1" max="180" placeholder="Opcional">
+          </div>
+          <div class="form-row">
+            <label for="link_label">Nome do cliente (para o convite)</label>
+            <input id="link_label" name="link_label" type="text" maxlength="60" placeholder="Ex.: João">
+          </div>
+          <button class="button primary" type="submit">Gerar convite e link</button>
+        </div>
+
+        <details class="invite-editor">
+          <summary>Opções do convite (número WhatsApp ou texto personalizado)</summary>
+          <div class="order-form compact-form">
+            <div class="form-row">
+              <label for="client_phone">WhatsApp do cliente (opcional — deixe em branco para escolher o contato)</label>
+              <input id="client_phone" name="client_phone" type="text" maxlength="20" placeholder="Ex.: 11999999999">
+            </div>
+            <div class="form-row">
+              <label for="invite_template">Texto do convite — use <code>{nome}</code>, <code>{link}</code> e <code>{tempo}</code></label>
+              <textarea id="invite_template" name="invite_template" rows="4" maxlength="500">${escapeHtml(settingsObj.defaultInviteTemplate)}</textarea>
+            </div>
+          </div>
+        </details>
+      </form>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div class="section-heading">
+          <h2>Links ativos</h2>
+          <span class="count-pill">${activeLinksList.length}</span>
+        </div>
+      </div>
+      <div class="stack-list">
+        ${linksHtml}
+      </div>
+    </section>`;
+
+  return renderAdminShell(
+    adminToken,
+    adminSession,
+    "links",
+    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length },
+    body,
+    flash
+  );
+}
+
+function renderAdminOrdersPage(
+  adminToken,
+  adminSession,
+  activeLinksList,
+  ordersList,
+  catalogList,
+  flash = null,
+  statusFilter = ""
+) {
+  const basePath = `/admin/${adminToken}`;
+  const ordersHref = `${basePath}/encomendas`;
+  const totalRevenue = ordersList.reduce((acc, o) => acc + Number(o.total || 0), 0);
+  const newCount = ordersList.filter((o) => o.status === "Novo").length;
+  const filteredOrders = statusFilter
+    ? ordersList.filter((o) => o.status === statusFilter)
+    : ordersList;
+
   const statusFilterHtml = `
     <div class="filter-bar" role="navigation" aria-label="Filtrar encomendas por status">
-      <a class="filter-pill${!statusFilter ? " active" : ""}" href="${escapeHtml(basePath)}">Todos (${ordersList.length})</a>
+      <a class="filter-pill${!statusFilter ? " active" : ""}" href="${escapeHtml(ordersHref)}">Todos (${ordersList.length})</a>
       ${ORDER_STATUSES.map((st) => {
         const count = ordersList.filter((o) => o.status === st).length;
         const activeClass = statusFilter === st ? " active" : "";
-        return `<a class="filter-pill${activeClass}" href="${escapeHtml(basePath)}?status=${encodeURIComponent(st)}">${escapeHtml(st)} (${count})</a>`;
+        return `<a class="filter-pill${activeClass}" href="${escapeHtml(ordersHref)}?status=${encodeURIComponent(st)}">${escapeHtml(st)} (${count})</a>`;
       }).join("")}
     </div>`;
 
@@ -544,6 +680,56 @@ function renderAdminDashboard(
         </form>`
       : "";
 
+  const body = `
+    <section class="stats-grid" aria-label="Resumo das encomendas">
+      <div class="stat-card">
+        <span class="stat-label">Total de encomendas</span>
+        <span class="stat-value">${ordersList.length}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Novas pendentes</span>
+        <span class="stat-value accent">${newCount}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Faturamento em RAM</span>
+        <span class="stat-value accent">${escapeHtml(formatBrl(totalRevenue))}</span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div class="section-heading">
+          <h1>Encomendas recebidas</h1>
+          <span class="count-pill">${filteredOrders.length}</span>
+        </div>
+        ${clearOrdersForm}
+      </div>
+      ${statusFilterHtml}
+      <div class="stack-list">
+        ${ordersHtml}
+      </div>
+    </section>`;
+
+  return renderAdminShell(
+    adminToken,
+    adminSession,
+    "encomendas",
+    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length },
+    body,
+    flash
+  );
+}
+
+function renderAdminProductsPage(
+  adminToken,
+  adminSession,
+  activeLinksList,
+  ordersList,
+  catalogList,
+  flash = null
+) {
+  const basePath = `/admin/${adminToken}`;
+
   const catalogAdminHtml =
     catalogList.length === 0
       ? `<div class="empty-state">Nenhum produto cadastrado. Adicione pelo menos 1 produto ao lado.</div>`
@@ -599,110 +785,12 @@ function renderAdminDashboard(
           })
           .join("");
 
-  return renderLayout(
-    "App Natal · Painel",
-    `${flashBanner}
-    <section class="stats-grid stats-grid-4" aria-label="Resumo">
-      <div class="stat-card">
-        <span class="stat-label">Links ativos</span>
-        <span class="stat-value accent">${activeLinksList.length}</span>
-      </div>
-      <div class="stat-card">
-        <span class="stat-label">Encomendas em RAM</span>
-        <span class="stat-value">${ordersList.length}</span>
-      </div>
-      <div class="stat-card">
-        <span class="stat-label">Faturamento em RAM</span>
-        <span class="stat-value accent">${escapeHtml(formatBrl(totalRevenue))}</span>
-      </div>
-      <div class="stat-card">
-        <span class="stat-label">Produtos · Entrega</span>
-        <span class="stat-value">${catalogList.length} · ${escapeHtml(formatBrl(settingsObj.deliveryFee))}</span>
-      </div>
-    </section>
-
-    <section class="panel">
-      <h1>Gerar link de encomenda</h1>
-      <p class="lead-small">
-        Defina o prazo e gere um link exclusivo de uso único. Ele se apaga sozinho ao vencer o tempo ou após o envio.
-      </p>
-
-      ${newLinkBanner}
-
-      <form class="generator-form-wrap" method="POST" action="${escapeHtml(basePath)}/gerar-link">
-        <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
-        <div class="generator-form generator-form-custom">
-          <div class="form-row">
-            <label for="ttl_minutes">Tempo rápido</label>
-            <select id="ttl_minutes" name="ttl_minutes">
-              <option value="1">1 minuto</option>
-              <option value="2" selected>2 minutos</option>
-              <option value="5">5 minutos</option>
-              <option value="10">10 minutos</option>
-              <option value="15">15 minutos</option>
-              <option value="30">30 minutos</option>
-            </select>
-          </div>
-          <div class="form-row">
-            <label for="custom_minutes">Ou min. (1–180)</label>
-            <input id="custom_minutes" name="custom_minutes" type="number" min="1" max="180" placeholder="Opcional">
-          </div>
-          <div class="form-row">
-            <label for="link_label">Nome do cliente (para o convite)</label>
-            <input id="link_label" name="link_label" type="text" maxlength="60" placeholder="Ex.: João">
-          </div>
-          <button class="button primary" type="submit">Gerar convite e link</button>
-        </div>
-
-        <details class="invite-editor">
-          <summary>Opções do convite (número WhatsApp ou texto personalizado)</summary>
-          <div class="order-form compact-form">
-            <div class="form-row">
-              <label for="client_phone">WhatsApp do cliente (opcional — deixe em branco para escolher o contato)</label>
-              <input id="client_phone" name="client_phone" type="text" maxlength="20" placeholder="Ex.: 11999999999">
-            </div>
-            <div class="form-row">
-              <label for="invite_template">Texto do convite — use <code>{nome}</code>, <code>{link}</code> e <code>{tempo}</code></label>
-              <textarea id="invite_template" name="invite_template" rows="4" maxlength="500">${escapeHtml(settingsObj.defaultInviteTemplate)}</textarea>
-            </div>
-          </div>
-        </details>
-      </form>
-    </section>
-
-    <div class="admin-columns">
+  const body = `
+    <div class="admin-columns admin-columns-top">
       <section class="panel">
         <div class="panel-head">
           <div class="section-heading">
-            <h2>Links ativos</h2>
-            <span class="count-pill">${activeLinksList.length}</span>
-          </div>
-        </div>
-        <div class="stack-list">
-          ${linksHtml}
-        </div>
-      </section>
-
-      <section class="panel">
-        <div class="panel-head">
-          <div class="section-heading">
-            <h2>Encomendas recebidas</h2>
-            <span class="count-pill">${filteredOrders.length}</span>
-          </div>
-          ${clearOrdersForm}
-        </div>
-        ${statusFilterHtml}
-        <div class="stack-list">
-          ${ordersHtml}
-        </div>
-      </section>
-    </div>
-
-    <div class="admin-columns">
-      <section class="panel">
-        <div class="panel-head">
-          <div class="section-heading">
-            <h2>Catálogo de produtos</h2>
+            <h1>Catálogo de produtos</h1>
             <span class="count-pill">${catalogList.length}</span>
           </div>
         </div>
@@ -737,37 +825,68 @@ function renderAdminDashboard(
           </div>
           <button class="button primary" type="submit">Adicionar ao catálogo</button>
         </form>
-
-        <hr class="panel-divider">
-
-        <div class="panel-head">
-          <h2>Entrega, WhatsApp e convite padrão</h2>
-        </div>
-        <form class="order-form compact-form" method="POST" action="${escapeHtml(basePath)}/salvar-config">
-          <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
-          <div class="inline-pair">
-            <div class="form-row">
-              <label for="cfg_fee_label">Rótulo da taxa</label>
-              <input id="cfg_fee_label" name="delivery_fee_label" type="text" maxlength="40" value="${escapeHtml(settingsObj.deliveryFeeLabel)}" required>
-            </div>
-            <div class="form-row">
-              <label for="cfg_fee">Valor (R$, 0 = grátis)</label>
-              <input id="cfg_fee" name="delivery_fee" type="text" maxlength="15" value="${escapeHtml(formatDecimalInput(settingsObj.deliveryFee))}" required>
-            </div>
-          </div>
-          <div class="form-row">
-            <label for="cfg_wa">WhatsApp padrão para receber pedidos (opcional — vazio = escolher contato)</label>
-            <input id="cfg_wa" name="whatsapp_number" type="text" maxlength="20" value="${escapeHtml(settingsObj.whatsappNumber || "")}" placeholder="Deixe vazio para escolher o contato no WhatsApp">
-          </div>
-          <div class="form-row">
-            <label for="cfg_invite">Texto padrão do convite (<code>{nome}</code>, <code>{link}</code>, <code>{tempo}</code>)</label>
-            <textarea id="cfg_invite" name="default_invite_template" rows="4" maxlength="500" required>${escapeHtml(settingsObj.defaultInviteTemplate)}</textarea>
-          </div>
-          <button class="button" type="submit">Salvar configurações</button>
-        </form>
       </section>
-    </div>`,
-    { headerLabel: "App Natal", headerRightHtml: headerRight, wide: true }
+    </div>`;
+
+  return renderAdminShell(
+    adminToken,
+    adminSession,
+    "produtos",
+    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length },
+    body,
+    flash
+  );
+}
+
+function renderAdminConfigPage(
+  adminToken,
+  adminSession,
+  activeLinksList,
+  ordersList,
+  catalogList,
+  settingsObj,
+  flash = null
+) {
+  const basePath = `/admin/${adminToken}`;
+
+  const body = `
+    <section class="panel panel-medium">
+      <h1>Configurações</h1>
+      <p class="lead-small">
+        Ajuste a taxa de entrega, o WhatsApp padrão para envio dos pedidos e o modelo padrão das mensagens de convite.
+      </p>
+
+      <form class="order-form" method="POST" action="${escapeHtml(basePath)}/salvar-config">
+        <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+        <div class="inline-pair">
+          <div class="form-row">
+            <label for="cfg_fee_label">Rótulo da taxa</label>
+            <input id="cfg_fee_label" name="delivery_fee_label" type="text" maxlength="40" value="${escapeHtml(settingsObj.deliveryFeeLabel)}" required>
+          </div>
+          <div class="form-row">
+            <label for="cfg_fee">Valor (R$, 0 = grátis)</label>
+            <input id="cfg_fee" name="delivery_fee" type="text" maxlength="15" value="${escapeHtml(formatDecimalInput(settingsObj.deliveryFee))}" required>
+          </div>
+        </div>
+        <div class="form-row">
+          <label for="cfg_wa">WhatsApp padrão para receber pedidos (opcional — vazio = escolher contato)</label>
+          <input id="cfg_wa" name="whatsapp_number" type="text" maxlength="20" value="${escapeHtml(settingsObj.whatsappNumber || "")}" placeholder="Deixe vazio para escolher o contato no WhatsApp">
+        </div>
+        <div class="form-row">
+          <label for="cfg_invite">Texto padrão do convite (<code>{nome}</code>, <code>{link}</code>, <code>{tempo}</code>)</label>
+          <textarea id="cfg_invite" name="default_invite_template" rows="5" maxlength="500" required>${escapeHtml(settingsObj.defaultInviteTemplate)}</textarea>
+        </div>
+        <button class="button primary" type="submit">Salvar configurações</button>
+      </form>
+    </section>`;
+
+  return renderAdminShell(
+    adminToken,
+    adminSession,
+    "config",
+    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length },
+    body,
+    flash
   );
 }
 
@@ -1411,21 +1530,25 @@ export function createAppServer(options = {}) {
       }
     }
 
-    // Painel autenticado do Admin (sem limite de tempo): /admin/<token>[/<acao>]
+    // Painel autenticado do Admin (páginas separadas, sem limite de tempo):
+    // GET:  /admin/<token> (Links), /encomendas, /produtos, /config
+    // POST: /gerar-link, /revogar-link, /status-pedido, /apagar-pedido, /limpar-pedidos,
+    //       /adicionar-produto, /editar-produto, /remover-produto, /salvar-config, /sair
     const adminMatch =
-      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(gerar-link|revogar-link|status-pedido|apagar-pedido|limpar-pedidos|adicionar-produto|editar-produto|remover-produto|salvar-config|sair))?$/.exec(
+      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|produtos|config|gerar-link|revogar-link|status-pedido|apagar-pedido|limpar-pedidos|adicionar-produto|editar-produto|remover-produto|salvar-config|sair))?$/.exec(
         pathname
       );
     if (adminMatch) {
       const adminToken = adminMatch[1];
-      const action = adminMatch[2] || "";
+      const segment = adminMatch[2] || "";
       const adminSession = adminSessions.get(adminToken);
       if (!adminSession) {
         sendHtml(res, 403, renderAdminLoginPage("Sessão encerrada. Entre novamente com sua chave."), method, respHeaders);
         return;
       }
 
-      if (!action && (method === "GET" || method === "HEAD")) {
+      const pageSegments = new Set(["", "links", "encomendas", "produtos", "config"]);
+      if (pageSegments.has(segment) && (method === "GET" || method === "HEAD")) {
         purgeAllExpired();
         const linksList = [...activeLinks.values()].reverse();
         const ordersList = [...storedOrders.values()].reverse();
@@ -1434,14 +1557,48 @@ export function createAppServer(options = {}) {
         const flash = adminSession.flash;
         adminSession.lastCreatedToken = "";
         adminSession.flash = null;
-        const queryIdx = (req.url || "").indexOf("?");
-        const queryParams = queryIdx >= 0 ? new URLSearchParams((req.url || "").slice(queryIdx + 1)) : null;
-        const rawStatusFilter = queryParams ? (queryParams.get("status") || "").trim() : "";
-        const statusFilter = ORDER_STATUSES.includes(rawStatusFilter) ? rawStatusFilter : "";
+
+        if (segment === "encomendas") {
+          const queryIdx = (req.url || "").indexOf("?");
+          const queryParams = queryIdx >= 0 ? new URLSearchParams((req.url || "").slice(queryIdx + 1)) : null;
+          const rawStatusFilter = queryParams ? (queryParams.get("status") || "").trim() : "";
+          const statusFilter = ORDER_STATUSES.includes(rawStatusFilter) ? rawStatusFilter : "";
+          sendHtml(
+            res,
+            200,
+            renderAdminOrdersPage(adminToken, adminSession, linksList, ordersList, catalogItems, flash, statusFilter),
+            method,
+            respHeaders
+          );
+          return;
+        }
+
+        if (segment === "produtos") {
+          sendHtml(
+            res,
+            200,
+            renderAdminProductsPage(adminToken, adminSession, linksList, ordersList, catalogItems, flash),
+            method,
+            respHeaders
+          );
+          return;
+        }
+
+        if (segment === "config") {
+          sendHtml(
+            res,
+            200,
+            renderAdminConfigPage(adminToken, adminSession, linksList, ordersList, catalogItems, appSettings, flash),
+            method,
+            respHeaders
+          );
+          return;
+        }
+
         sendHtml(
           res,
           200,
-          renderAdminDashboard(
+          renderAdminLinksPage(
             adminToken,
             adminSession,
             linksList,
@@ -1450,8 +1607,7 @@ export function createAppServer(options = {}) {
             appSettings,
             publicOrigin,
             lastToken,
-            flash,
-            statusFilter
+            flash
           ),
           method,
           respHeaders
@@ -1459,7 +1615,8 @@ export function createAppServer(options = {}) {
         return;
       }
 
-      if (action && method === "POST") {
+      const action = segment;
+      if (!pageSegments.has(action) && method === "POST") {
         let params;
         try {
           params = await readFormBody(req);
@@ -1490,19 +1647,6 @@ export function createAppServer(options = {}) {
           return;
         }
 
-        if (action === "status-pedido") {
-          const code = (params.get("order_code") || "").trim();
-          const nextStatus = (params.get("status") || "").trim();
-          const order = storedOrders.get(code);
-          if (order && ORDER_STATUSES.includes(nextStatus)) {
-            order.status = nextStatus;
-            adminSession.flash = { type: "ok", message: `Encomenda ${code} atualizada para "${nextStatus}".` };
-          }
-          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
-          res.end();
-          return;
-        }
-
         if (action === "revogar-link") {
           const tokenToRevoke = (params.get("token") || "").trim();
           deleteLink(tokenToRevoke);
@@ -1512,11 +1656,24 @@ export function createAppServer(options = {}) {
           return;
         }
 
+        if (action === "status-pedido") {
+          const code = (params.get("order_code") || "").trim();
+          const nextStatus = (params.get("status") || "").trim();
+          const order = storedOrders.get(code);
+          if (order && ORDER_STATUSES.includes(nextStatus)) {
+            order.status = nextStatus;
+            adminSession.flash = { type: "ok", message: `Encomenda ${code} atualizada para "${nextStatus}".` };
+          }
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/encomendas` });
+          res.end();
+          return;
+        }
+
         if (action === "apagar-pedido") {
           const code = (params.get("order_code") || "").trim();
           deleteOrder(code);
           adminSession.flash = { type: "ok", message: `Encomenda ${code} apagada da RAM.` };
-          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/encomendas` });
           res.end();
           return;
         }
@@ -1526,7 +1683,7 @@ export function createAppServer(options = {}) {
             deleteOrder(code);
           }
           adminSession.flash = { type: "ok", message: "Todas as encomendas foram apagadas da RAM." };
-          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/encomendas` });
           res.end();
           return;
         }
@@ -1554,7 +1711,7 @@ export function createAppServer(options = {}) {
             persistCatalog();
             adminSession.flash = { type: "ok", message: `Produto "${name}" adicionado ao catálogo.` };
           }
-          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/produtos` });
           res.end();
           return;
         }
@@ -1583,7 +1740,7 @@ export function createAppServer(options = {}) {
             persistCatalog();
             adminSession.flash = { type: "ok", message: `Produto "${name}" atualizado.` };
           }
-          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/produtos` });
           res.end();
           return;
         }
@@ -1596,7 +1753,7 @@ export function createAppServer(options = {}) {
             persistCatalog();
             adminSession.flash = { type: "ok", message: "Produto removido do catálogo." };
           }
-          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/produtos` });
           res.end();
           return;
         }
@@ -1620,7 +1777,7 @@ export function createAppServer(options = {}) {
             persistSettings();
             adminSession.flash = { type: "ok", message: "Configurações de entrega, WhatsApp e convite padrão salvas." };
           }
-          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/config` });
           res.end();
           return;
         }
