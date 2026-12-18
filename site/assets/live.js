@@ -14,17 +14,63 @@
 
   const messagesEl = document.querySelector("[data-chat-messages]");
   const remainingEl = document.querySelector("[data-chat-remaining]");
+  const typingEl = document.querySelector("[data-typing-indicator]");
   const sidebarEl = document.querySelector("[data-chat-sidebar]");
   const sidebarCountEl = document.querySelector("[data-chat-sidebar-count]");
   const linksListEl = document.querySelector("[data-active-links-list]");
   const linksCountEl = document.querySelector("[data-active-links-count]");
   const newOrdersBanner = document.getElementById("live-new-orders-banner");
   const chatForm = document.querySelector("[data-live-chat-form]");
+  const soundToggleBtn = document.querySelector("[data-sound-toggle]");
+  const photoFileInput = document.querySelector("[data-photo-file]");
+  const photoHiddenInput = document.querySelector("[data-photo-input]");
+  const photoStatusEl = document.querySelector("[data-photo-status]");
+  const photoLabelEl = document.querySelector("[data-photo-label]");
+  const photoClearBtn = document.querySelector("[data-photo-clear]");
 
   let lastMessagesHtml = messagesEl ? messagesEl.innerHTML : "";
   let lastSidebarHtml = sidebarEl ? sidebarEl.innerHTML : "";
   let lastLinksHtml = linksListEl ? linksListEl.innerHTML : "";
+  let lastSeenMsgId = null;
+  let lastSeenUnread = null;
+  let soundEnabled = true;
+  let audioCtx = null;
   let inFlight = false;
+  let lastTypingPingAt = 0;
+
+  function playNotificationChime() {
+    if (!soundEnabled) return;
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      if (!audioCtx) audioCtx = new Ctx();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(784, now);
+      osc.frequency.setValueAtTime(1046.5, now + 0.07);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(0.06, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + 0.23);
+    } catch {
+      // Navegador pode bloquear áudio até a primeira interação do usuário
+    }
+  }
+
+  if (soundToggleBtn) {
+    soundToggleBtn.addEventListener("click", function () {
+      soundEnabled = !soundEnabled;
+      soundToggleBtn.setAttribute("aria-pressed", soundEnabled ? "true" : "false");
+      soundToggleBtn.textContent = soundEnabled ? "Som: ON" : "Som: OFF";
+      if (soundEnabled) playNotificationChime();
+    });
+  }
 
   function scrollChatToBottom(force) {
     if (!messagesEl) return;
@@ -53,6 +99,89 @@
     }
   }
 
+  function setTypingVisible(isTyping) {
+    if (!typingEl) return;
+    typingEl.hidden = !isTyping;
+  }
+
+  function clearSelectedPhoto() {
+    if (photoHiddenInput) photoHiddenInput.value = "";
+    if (photoFileInput) photoFileInput.value = "";
+    if (photoStatusEl) photoStatusEl.hidden = true;
+  }
+
+  // Re-codifica a foto via Canvas local para remover 100% dos metadados EXIF/GPS antes do envio
+  function stripMetadataAndEncodePhoto(file) {
+    return new Promise(function (resolve, reject) {
+      const objUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = function () {
+        try {
+          const maxDim = 1080;
+          let w = img.naturalWidth || img.width;
+          let h = img.naturalHeight || img.height;
+          if (w > maxDim || h > maxDim) {
+            if (w >= h) {
+              h = Math.round((h * maxDim) / w);
+              w = maxDim;
+            } else {
+              w = Math.round((w * maxDim) / h);
+              h = maxDim;
+            }
+          }
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, w);
+          canvas.height = Math.max(1, h);
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+          let quality = 0.82;
+          let dataUrl = canvas.toDataURL("image/jpeg", quality);
+          while (dataUrl.length > 500000 && quality > 0.35) {
+            quality -= 0.12;
+            dataUrl = canvas.toDataURL("image/jpeg", quality);
+          }
+          URL.revokeObjectURL(objUrl);
+          resolve(dataUrl);
+        } catch (err) {
+          URL.revokeObjectURL(objUrl);
+          reject(err);
+        }
+      };
+      img.onerror = function () {
+        URL.revokeObjectURL(objUrl);
+        reject(new Error("INVALID_IMAGE"));
+      };
+      img.src = objUrl;
+    });
+  }
+
+  if (photoFileInput && photoHiddenInput) {
+    photoFileInput.addEventListener("change", async function () {
+      const file = photoFileInput.files && photoFileInput.files[0];
+      if (!file) {
+        clearSelectedPhoto();
+        return;
+      }
+      if (photoStatusEl) photoStatusEl.hidden = false;
+      if (photoLabelEl) photoLabelEl.textContent = "Removendo metadados e comprimindo foto...";
+      try {
+        const cleanDataUrl = await stripMetadataAndEncodePhoto(file);
+        photoHiddenInput.value = cleanDataUrl;
+        const approxKb = Math.round((cleanDataUrl.length * 0.75) / 1024);
+        if (photoLabelEl) {
+          photoLabelEl.textContent = "Foto pronta (" + approxKb + " KB · metadados removidos)";
+        }
+      } catch {
+        clearSelectedPhoto();
+      }
+    });
+  }
+
+  if (photoClearBtn) {
+    photoClearBtn.addEventListener("click", clearSelectedPhoto);
+  }
+
   function updateTabCounts(counts) {
     if (!counts) return;
     const map = {
@@ -77,6 +206,12 @@
         chatBadge.classList.remove("tab-count-alert");
       }
     }
+    if (mode === "admin" && tab !== "chat") {
+      if (lastSeenUnread !== null && counts.unreadChats > lastSeenUnread) {
+        playNotificationChime();
+      }
+      lastSeenUnread = counts.unreadChats || 0;
+    }
   }
 
   function updateStats(stats) {
@@ -90,6 +225,7 @@
   }
 
   function renderExpiredChatNotice() {
+    setTypingVisible(false);
     if (messagesEl) {
       messagesEl.innerHTML =
         '<div class="chat-system"><span>Esta conversa expirou ou foi encerrada.</span></div>';
@@ -105,17 +241,81 @@
     }
   }
 
-  // Envio instantâneo no chat sem recarregar a página (mantém foco no campo)
+  // Apagar mensagem individual sem recarregar a página (Admin)
+  if (messagesEl && mode === "admin") {
+    messagesEl.addEventListener("submit", async function (event) {
+      const delForm = event.target.closest("[data-live-del-msg]");
+      if (!delForm) return;
+      event.preventDefault();
+      try {
+        const fd = new FormData(delForm);
+        const bodyParams = new URLSearchParams();
+        for (const [k, v] of fd.entries()) bodyParams.append(k, String(v));
+        const res = await fetch(delForm.action, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+            "X-Live": "1",
+          },
+          body: bodyParams.toString(),
+          cache: "no-store",
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.messagesHtml) updateChatMessages(data.messagesHtml, false);
+          if (data.sidebarHtml && sidebarEl && data.sidebarHtml !== lastSidebarHtml) {
+            sidebarEl.innerHTML = data.sidebarHtml;
+            lastSidebarHtml = data.sidebarHtml;
+          }
+        }
+      } catch {
+        // Ignora erro temporário
+      }
+    });
+  }
+
+  // Envio instantâneo no chat + ping "Digitando..." + respostas rápidas
   if (chatForm) {
     const input = chatForm.querySelector('input[name="message"]');
     const submitBtn = chatForm.querySelector('button[type="submit"]');
+    const typingEndpoint = chatForm.dataset.typingEndpoint || "";
     let sending = false;
 
-    chatForm.addEventListener("submit", async function (event) {
-      event.preventDefault();
+    async function sendTypingPing() {
+      if (!typingEndpoint) return;
+      const now = Date.now();
+      if (now - lastTypingPingAt < 2000) return;
+      lastTypingPingAt = now;
+      try {
+        const params = new URLSearchParams();
+        const csrfField = chatForm.querySelector('input[name="csrf"]');
+        const tokenField = chatForm.querySelector('input[name="chat_token"]');
+        if (csrfField) params.append("csrf", csrfField.value);
+        if (tokenField) params.append("chat_token", tokenField.value);
+        await fetch(typingEndpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded; charset=utf-8" },
+          body: params.toString(),
+          cache: "no-store",
+        });
+      } catch {
+        // Silencioso
+      }
+    }
+
+    if (input) {
+      input.addEventListener("input", function () {
+        if (input.value.trim().length > 0) {
+          sendTypingPing();
+        }
+      });
+    }
+
+    async function submitChatMessage() {
       if (sending || !input) return;
       const text = input.value.trim();
-      if (!text) return;
+      const hasPhoto = Boolean(photoHiddenInput && photoHiddenInput.value);
+      if (!text && !hasPhoto) return;
 
       sending = true;
       if (submitBtn) submitBtn.disabled = true;
@@ -124,6 +324,7 @@
         const formData = new FormData(chatForm);
         const bodyParams = new URLSearchParams();
         for (const [k, v] of formData.entries()) {
+          if (v instanceof File) continue;
           bodyParams.append(k, String(v));
         }
 
@@ -145,6 +346,8 @@
         if (res.ok) {
           const data = await res.json();
           input.value = "";
+          clearSelectedPhoto();
+          if (data.lastMsgId) lastSeenMsgId = data.lastMsgId;
           if (data.messagesHtml) {
             updateChatMessages(data.messagesHtml, true);
           }
@@ -163,13 +366,36 @@
           }
         }
       } catch {
-        // Em caso de falha momentânea, mantém o texto no campo para reenviar
+        // Mantém o conteúdo no campo para tentar novamente
       } finally {
         sending = false;
         if (submitBtn) submitBtn.disabled = false;
         if (input && !input.disabled) input.focus();
       }
+    }
+
+    chatForm.addEventListener("submit", function (event) {
+      event.preventDefault();
+      submitChatMessage();
     });
+
+    // Botões de resposta rápida com 1 clique
+    const quickButtons = document.querySelectorAll("[data-quick-reply]");
+    quickButtons.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        if (!input || input.disabled) return;
+        input.value = btn.dataset.quickReply || "";
+        submitChatMessage();
+      });
+    });
+  }
+
+  function handleIncomingSound(lastMsgId, lastSender, expectedOtherSender) {
+    if (!lastMsgId) return;
+    if (lastSeenMsgId !== null && lastMsgId !== lastSeenMsgId && lastSender === expectedOtherSender) {
+      playNotificationChime();
+    }
+    lastSeenMsgId = lastMsgId;
   }
 
   async function pollOnce() {
@@ -197,9 +423,11 @@
           renderExpiredChatNotice();
           return;
         }
+        setTypingVisible(Boolean(data.otherTyping));
         if (data.remainingText && remainingEl) {
           remainingEl.textContent = data.remainingText;
         }
+        handleIncomingSound(data.lastMsgId, data.lastSender, "admin");
         if (data.messagesHtml) {
           updateChatMessages(data.messagesHtml, false);
         }
@@ -222,9 +450,11 @@
             if (data.chat.exists === false) {
               renderExpiredChatNotice();
             } else {
+              setTypingVisible(Boolean(data.chat.otherTyping));
               if (data.chat.remainingText && remainingEl) {
                 remainingEl.textContent = data.chat.remainingText;
               }
+              handleIncomingSound(data.chat.lastMsgId, data.chat.lastSender, "client");
               if (data.chat.messagesHtml) {
                 updateChatMessages(data.chat.messagesHtml, false);
               }
@@ -250,7 +480,7 @@
         }
       }
     } catch {
-      // Ignora oscilações de rede e tenta novamente no próximo ciclo
+      // Ignora oscilações temporárias de rede
     } finally {
       inFlight = false;
     }

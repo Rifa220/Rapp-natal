@@ -36,7 +36,18 @@ const MAX_ACTIVE_LINKS = 500;
 const MAX_STORED_ORDERS = 500;
 const MAX_ACTIVE_CHATS = 200;
 const MAX_CHAT_MESSAGES = 120;
+const MAX_CHAT_IMAGES = 25;
+const MAX_IMAGE_BYTES = 400 * 1024; // 400 KB por foto comprimida em RAM
+const TYPING_TTL_MS = 4500;
 const MAX_BODY_BYTES = 32768;
+const MAX_CHAT_BODY_BYTES = 650 * 1024;
+const QUICK_REPLIES = [
+  "Pedido recebido!",
+  "Já está em preparo.",
+  "Saiu para entrega!",
+  "Qual ponto de referência?",
+  "Obrigado pela preferência!",
+];
 
 const PRIVACY_HEADERS = {
   "Content-Security-Policy":
@@ -537,7 +548,7 @@ function getAvatarInitial(name) {
   return clean ? clean[0].toUpperCase() : "C";
 }
 
-function renderChatMessagesHtml(messages, viewerRole) {
+function renderChatMessagesHtml(messages, viewerRole, roomToken = "", adminContext = null) {
   if (!messages || messages.length === 0) {
     return `<div class="chat-empty">Nenhuma mensagem ainda. Envie a primeira mensagem abaixo.</div>`;
   }
@@ -550,11 +561,37 @@ function renderChatMessagesHtml(messages, viewerRole) {
       const sideClass = isMine ? "chat-row mine" : "chat-row theirs";
       const authorLabel = msg.sender === "admin" ? "Atendimento" : msg.author || "Cliente";
       const ticks = isMine ? `<span class="chat-ticks" aria-hidden="true">✓✓</span>` : "";
+
+      const imageHtml =
+        msg.imageId && roomToken
+          ? `<a class="chat-img-link" href="/chat/${escapeHtml(roomToken)}/img/${escapeHtml(msg.imageId)}" target="_blank" rel="noreferrer"><img class="chat-img" src="/chat/${escapeHtml(roomToken)}/img/${escapeHtml(msg.imageId)}" alt="Foto enviada"></a>`
+          : "";
+
+      const actionHtml =
+        msg.actionUrl && msg.actionLabel
+          ? `<a class="button sm primary chat-action-btn" href="${escapeHtml(msg.actionUrl)}" target="_blank" rel="noreferrer">${escapeHtml(msg.actionLabel)}</a>`
+          : "";
+
+      const deleteBtnHtml =
+        adminContext && msg.id
+          ? `<form class="chat-del-form" data-live-del-msg method="POST" action="${escapeHtml(adminContext.basePath)}/chat-apagar-msg">
+              <input type="hidden" name="csrf" value="${escapeHtml(adminContext.csrf)}">
+              <input type="hidden" name="chat_token" value="${escapeHtml(roomToken)}">
+              <input type="hidden" name="msg_id" value="${escapeHtml(msg.id)}">
+              <button class="chat-del-btn" type="submit" title="Apagar mensagem" aria-label="Apagar mensagem">×</button>
+            </form>`
+          : "";
+
       return `
       <div class="${sideClass}">
         <div class="chat-bubble">
-          ${!isMine ? `<span class="chat-author">${escapeHtml(authorLabel)}</span>` : ""}
-          <p class="chat-text">${escapeHtml(msg.text)}</p>
+          <div class="chat-bubble-top">
+            ${!isMine ? `<span class="chat-author">${escapeHtml(authorLabel)}</span>` : "<span></span>"}
+            ${deleteBtnHtml}
+          </div>
+          ${imageHtml}
+          ${msg.text ? `<p class="chat-text">${escapeHtml(msg.text)}</p>` : ""}
+          ${actionHtml}
           <span class="chat-meta">${escapeHtml(msg.timeUtc)}${ticks}</span>
         </div>
       </div>`;
@@ -571,7 +608,9 @@ function renderChatSidebarHtml(adminToken, chatsList, selectedToken = "") {
     .map((room) => {
       const isSelected = selectedToken && selectedToken === room.token;
       const lastMsg = room.messages[room.messages.length - 1];
-      const preview = lastMsg ? lastMsg.text.slice(0, 48) : "Conversa iniciada";
+      const preview = lastMsg
+        ? (lastMsg.text || (lastMsg.imageId ? "📷 Foto" : "Mensagem")).slice(0, 48)
+        : "Conversa iniciada";
       const unreadPill =
         room.unreadByAdmin > 0
           ? `<span class="chat-unread">${escapeHtml(room.unreadByAdmin)}</span>`
@@ -667,6 +706,11 @@ function renderAdminChatPage(
     const waShareUrl = buildWhatsAppUrl(
       `Olá${selectedChat.clientName ? `, ${selectedChat.clientName}` : ""}! Acesse nosso chat direto aqui:\n${roomUrl}`
     );
+    const adminCtx = { basePath, csrf: adminSession.csrf };
+
+    const quickRepliesHtml = QUICK_REPLIES.map(
+      (txt) => `<button class="quick-chip" type="button" data-quick-reply="${escapeHtml(txt)}">${escapeHtml(txt)}</button>`
+    ).join("");
 
     mainChatHtml = `
       <div class="chat-window">
@@ -682,7 +726,18 @@ function renderAdminChatPage(
             </div>
           </div>
           <div class="card-actions-inline">
+            <button class="button sm" type="button" data-sound-toggle aria-pressed="true" title="Ligar ou silenciar alerta sonoro">Som: ON</button>
             <a class="button sm" href="${escapeHtml(waShareUrl)}" target="_blank" rel="noreferrer noopener">Enviar link</a>
+            <form method="POST" action="${escapeHtml(basePath)}/chat-estender">
+              <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+              <input type="hidden" name="chat_token" value="${escapeHtml(selectedChat.token)}">
+              <button class="button sm" type="submit" title="Adicionar +1 hora à sala">+1h</button>
+            </form>
+            <form method="POST" action="${escapeHtml(basePath)}/chat-limpar">
+              <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+              <input type="hidden" name="chat_token" value="${escapeHtml(selectedChat.token)}">
+              <button class="button sm" type="submit" title="Limpar histórico de mensagens">Limpar</button>
+            </form>
             <form method="POST" action="${escapeHtml(basePath)}/encerrar-chat">
               <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
               <input type="hidden" name="chat_token" value="${escapeHtml(selectedChat.token)}">
@@ -699,13 +754,37 @@ function renderAdminChatPage(
         </details>
 
         <div class="chat-messages" data-chat-messages data-msg-count="${selectedChat.messages.length}">
-          ${renderChatMessagesHtml(selectedChat.messages, "admin")}
+          ${renderChatMessagesHtml(selectedChat.messages, "admin", selectedChat.token, adminCtx)}
         </div>
 
-        <form class="chat-composer" data-live-chat-form method="POST" action="${escapeHtml(basePath)}/chat-enviar">
+        <div class="typing-indicator" data-typing-indicator hidden>
+          <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+          <span>Cliente digitando...</span>
+        </div>
+
+        <div class="quick-bar">
+          ${quickRepliesHtml}
+          <form class="inline-form" method="POST" action="${escapeHtml(basePath)}/chat-enviar-link">
+            <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+            <input type="hidden" name="chat_token" value="${escapeHtml(selectedChat.token)}">
+            <button class="quick-chip quick-chip-accent" type="submit">+ Link pedido (2 min)</button>
+          </form>
+        </div>
+
+        <div class="photo-status" data-photo-status hidden>
+          <span data-photo-label>Foto pronta (metadados removidos)</span>
+          <button class="button sm" type="button" data-photo-clear>Remover foto</button>
+        </div>
+
+        <form class="chat-composer" data-live-chat-form data-typing-endpoint="${escapeHtml(basePath)}/api/chat-typing" method="POST" action="${escapeHtml(basePath)}/chat-enviar">
           <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
           <input type="hidden" name="chat_token" value="${escapeHtml(selectedChat.token)}">
-          <input name="message" type="text" maxlength="500" autocomplete="off" placeholder="Digite uma mensagem..." required>
+          <input type="hidden" name="image_data" value="" data-photo-input>
+          <label class="photo-pick-btn" title="Enviar foto (metadados removidos automaticamente)">
+            📷
+            <input type="file" accept="image/png,image/jpeg,image/webp" data-photo-file hidden>
+          </label>
+          <input name="message" type="text" maxlength="500" autocomplete="off" placeholder="Digite uma mensagem...">
           <button class="button primary" type="submit">Enviar</button>
         </form>
       </div>`;
@@ -779,18 +858,35 @@ function renderCustomerChatPage(room, errorMsg = "") {
               </div>
             </div>
           </div>
-          <span class="muted-small">Tempo real</span>
+          <div class="card-actions-inline">
+            <button class="button sm" type="button" data-sound-toggle aria-pressed="true">Som: ON</button>
+          </div>
         </div>
 
         ${errorBanner}
 
         <div class="chat-messages" data-chat-messages data-msg-count="${room.messages.length}">
-          ${renderChatMessagesHtml(room.messages, "client")}
+          ${renderChatMessagesHtml(room.messages, "client", room.token)}
         </div>
 
-        <form class="chat-composer" data-live-chat-form method="POST" action="${escapeHtml(roomPath)}">
+        <div class="typing-indicator" data-typing-indicator hidden>
+          <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+          <span>Atendimento digitando...</span>
+        </div>
+
+        <div class="photo-status" data-photo-status hidden>
+          <span data-photo-label>Foto pronta (metadados removidos)</span>
+          <button class="button sm" type="button" data-photo-clear>Remover foto</button>
+        </div>
+
+        <form class="chat-composer" data-live-chat-form data-typing-endpoint="${escapeHtml(roomPath)}/api/typing" method="POST" action="${escapeHtml(roomPath)}">
           <input type="hidden" name="csrf" value="${escapeHtml(room.clientCsrf)}">
-          <input name="message" type="text" maxlength="500" autocomplete="off" placeholder="Escreva sua mensagem..." required>
+          <input type="hidden" name="image_data" value="" data-photo-input>
+          <label class="photo-pick-btn" title="Enviar foto (metadados removidos automaticamente)">
+            📷
+            <input type="file" accept="image/png,image/jpeg,image/webp" data-photo-file hidden>
+          </label>
+          <input name="message" type="text" maxlength="500" autocomplete="off" placeholder="Escreva sua mensagem...">
           <button class="button primary" type="submit">Enviar</button>
         </form>
       </div>
@@ -1687,13 +1783,13 @@ function sendHtml(res, statusCode, html, method = "GET", baseHeaders = PRIVACY_H
   res.end(method === "HEAD" ? undefined : body);
 }
 
-function readFormBody(req) {
+function readFormBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on("data", (chunk) => {
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > maxBytes) {
         reject(new Error("BODY_TOO_LARGE"));
         req.destroy();
         return;
@@ -1706,6 +1802,26 @@ function readFormBody(req) {
     });
     req.on("error", reject);
   });
+}
+
+function decodeValidatedImageDataUrl(dataUrl) {
+  const raw = String(dataUrl || "").trim();
+  const match = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(raw);
+  if (!match) return null;
+  const mimeSubtype = match[1];
+  const buf = Buffer.from(match[2], "base64");
+  if (buf.length < 16 || buf.length > MAX_IMAGE_BYTES) return null;
+
+  // Valida assinatura binária (magic bytes) para impedir payload forjado
+  const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  const isWebp = buf.length >= 12 && buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "WEBP";
+
+  if (mimeSubtype === "jpeg" && !isJpeg) return null;
+  if (mimeSubtype === "png" && !isPng) return null;
+  if (mimeSubtype === "webp" && !isWebp) return null;
+
+  return { contentType: `image/${mimeSubtype}`, buffer: buf };
 }
 
 function serveStaticAsset(req, res, pathname, baseHeaders = PRIVACY_HEADERS) {
@@ -1842,8 +1958,20 @@ export function createAppServer(options = {}) {
     const room = activeChats.get(token);
     if (room) {
       clearTimeout(room.timer);
+      if (room.images) room.images.clear();
       activeChats.delete(token);
     }
+  }
+
+  function extendChatRoom(room, addMinutes = 60) {
+    const now = Date.now();
+    const base = Math.max(now, room.expiresAt);
+    const maxAllowed = now + 48 * 60 * 60 * 1000;
+    room.expiresAt = Math.min(maxAllowed, base + addMinutes * 60 * 1000);
+    clearTimeout(room.timer);
+    const delay = Math.max(1000, room.expiresAt - now);
+    room.timer = setTimeout(() => deleteChatRoom(room.token), delay);
+    if (typeof room.timer.unref === "function") room.timer.unref();
   }
 
   function createChatRoom({ clientName = "", orderCode = "", ttlMinutes = CHAT_DEFAULT_TTL_MINUTES, systemMessage = "" }) {
@@ -1860,12 +1988,13 @@ export function createAppServer(options = {}) {
     const now = Date.now();
     const expiresAt = now + ttlMs;
 
-    const timer = setTimeout(() => activeChats.delete(token), ttlMs);
+    const timer = setTimeout(() => deleteChatRoom(token), ttlMs);
     if (typeof timer.unref === "function") timer.unref();
 
     const messages = [];
     if (systemMessage) {
       messages.push({
+        id: crypto.randomBytes(6).toString("hex"),
         sender: "system",
         author: "Sistema",
         text: systemMessage,
@@ -1879,6 +2008,9 @@ export function createAppServer(options = {}) {
       clientName: String(clientName || "").trim().slice(0, 60),
       orderCode: String(orderCode || "").trim().slice(0, 24),
       messages,
+      images: new Map(),
+      typingAdminUntil: 0,
+      typingClientUntil: 0,
       unreadByAdmin: 0,
       createdAt: now,
       updatedAt: now,
@@ -1899,24 +2031,64 @@ export function createAppServer(options = {}) {
     return room;
   }
 
-  function appendChatMessage(room, sender, author, text) {
+  function appendChatMessage(room, sender, author, text, extra = {}) {
     const clean = String(text || "").trim().slice(0, 500);
-    if (!clean) return false;
+    let imageId = "";
+
+    if (extra.imageData) {
+      const decoded = decodeValidatedImageDataUrl(extra.imageData);
+      if (decoded) {
+        if (room.images.size >= MAX_CHAT_IMAGES) {
+          const oldestImg = room.images.keys().next().value;
+          if (oldestImg) room.images.delete(oldestImg);
+        }
+        imageId = crypto.randomBytes(8).toString("hex");
+        room.images.set(imageId, decoded);
+      }
+    }
+
+    if (!clean && !imageId && !extra.actionUrl) return false;
+
     const now = Date.now();
     if (room.messages.length >= MAX_CHAT_MESSAGES) {
-      room.messages.shift();
+      const removed = room.messages.shift();
+      if (removed && removed.imageId) room.images.delete(removed.imageId);
     }
+
     room.messages.push({
+      id: crypto.randomBytes(6).toString("hex"),
       sender,
       author: String(author || "").trim().slice(0, 60),
       text: clean,
+      imageId,
+      actionUrl: extra.actionUrl || "",
+      actionLabel: extra.actionLabel || "",
       timeUtc: new Date(now).toISOString().slice(11, 16) + " UTC",
     });
     room.updatedAt = now;
     if (sender === "client") {
+      room.typingClientUntil = 0;
       room.unreadByAdmin = (room.unreadByAdmin || 0) + 1;
+    } else if (sender === "admin") {
+      room.typingAdminUntil = 0;
     }
     return true;
+  }
+
+  function deleteSingleChatMessage(room, msgId) {
+    const idx = room.messages.findIndex((m) => m.id === msgId);
+    if (idx === -1) return false;
+    const [removed] = room.messages.splice(idx, 1);
+    if (removed && removed.imageId) {
+      room.images.delete(removed.imageId);
+    }
+    return true;
+  }
+
+  function clearChatMessages(room) {
+    room.messages = [];
+    room.images.clear();
+    room.unreadByAdmin = 0;
   }
 
   function getAdminCounts() {
@@ -2099,6 +2271,50 @@ export function createAppServer(options = {}) {
       return;
     }
 
+    // Imagem em RAM de uma sala de chat: GET /chat/<token>/img/<imgId>
+    const chatImgMatch = /^\/chat\/([A-Za-z0-9_-]{20,64})\/img\/([a-f0-9]{16})$/.exec(pathname);
+    if (chatImgMatch && (method === "GET" || method === "HEAD")) {
+      const room = getValidChatRoom(chatImgMatch[1]);
+      if (!room) {
+        res.writeHead(410, respHeaders);
+        res.end();
+        return;
+      }
+      const imgObj = room.images.get(chatImgMatch[2]);
+      if (!imgObj) {
+        res.writeHead(404, respHeaders);
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        ...respHeaders,
+        "Content-Type": imgObj.contentType,
+        "Content-Length": String(imgObj.buffer.length),
+      });
+      res.end(method === "HEAD" ? undefined : imgObj.buffer);
+      return;
+    }
+
+    // Ping "Digitando..." do Cliente: POST /chat/<token>/api/typing
+    const chatTypingMatch = /^\/chat\/([A-Za-z0-9_-]{20,64})\/api\/typing$/.exec(pathname);
+    if (chatTypingMatch && method === "POST") {
+      const room = getValidChatRoom(chatTypingMatch[1]);
+      if (!room) {
+        sendJson(res, 410, { expired: true }, respHeaders);
+        return;
+      }
+      try {
+        const params = await readFormBody(req, 1024);
+        if (safeEqual(room.clientCsrf, params.get("csrf") || "")) {
+          room.typingClientUntil = Date.now() + TYPING_TTL_MS;
+        }
+      } catch {
+        // Ignora ping inválido
+      }
+      sendJson(res, 200, { ok: true }, respHeaders);
+      return;
+    }
+
     // API tempo real da Sala de Chat do Cliente: GET /chat/<token>/api/messages
     const chatApiMatch = /^\/chat\/([A-Za-z0-9_-]{20,64})\/api\/messages$/.exec(pathname);
     if (chatApiMatch && method === "GET") {
@@ -2107,14 +2323,18 @@ export function createAppServer(options = {}) {
         sendJson(res, 410, { expired: true }, respHeaders);
         return;
       }
+      const last = room.messages[room.messages.length - 1];
       sendJson(
         res,
         200,
         {
           expired: false,
           remainingText: formatRemaining(room.expiresAt - Date.now()),
+          otherTyping: Date.now() < (room.typingAdminUntil || 0),
           messageCount: room.messages.length,
-          messagesHtml: renderChatMessagesHtml(room.messages, "client"),
+          lastMsgId: last ? last.id : "",
+          lastSender: last ? last.sender : "",
+          messagesHtml: renderChatMessagesHtml(room.messages, "client", room.token),
         },
         respHeaders
       );
@@ -2144,10 +2364,10 @@ export function createAppServer(options = {}) {
       if (method === "POST") {
         let params;
         try {
-          params = await readFormBody(req);
+          params = await readFormBody(req, MAX_CHAT_BODY_BYTES);
         } catch {
-          if (isLiveAjax) sendJson(res, 413, { error: "Mensagem muito grande." }, respHeaders);
-          else sendHtml(res, 413, renderCustomerChatPage(room, "Mensagem muito grande."), "GET", respHeaders);
+          if (isLiveAjax) sendJson(res, 413, { error: "Mensagem ou foto muito grande." }, respHeaders);
+          else sendHtml(res, 413, renderCustomerChatPage(room, "Mensagem ou foto muito grande."), "GET", respHeaders);
           return;
         }
 
@@ -2165,22 +2385,26 @@ export function createAppServer(options = {}) {
         }
 
         const msgText = (params.get("message") || "").trim();
-        if (!msgText) {
-          if (isLiveAjax) sendJson(res, 400, { error: "Digite uma mensagem." }, respHeaders);
-          else sendHtml(res, 400, renderCustomerChatPage(freshRoom, "Digite uma mensagem antes de enviar."), "GET", respHeaders);
+        const imageData = (params.get("image_data") || "").trim();
+        const appended = appendChatMessage(freshRoom, "client", freshRoom.clientName || "Cliente", msgText, { imageData });
+        if (!appended) {
+          if (isLiveAjax) sendJson(res, 400, { error: "Digite uma mensagem ou anexe uma foto." }, respHeaders);
+          else sendHtml(res, 400, renderCustomerChatPage(freshRoom, "Digite uma mensagem ou anexe uma foto."), "GET", respHeaders);
           return;
         }
-
-        appendChatMessage(freshRoom, "client", freshRoom.clientName || "Cliente", msgText);
         if (isLiveAjax) {
+          const last = freshRoom.messages[freshRoom.messages.length - 1];
           sendJson(
             res,
             200,
             {
               ok: true,
               remainingText: formatRemaining(freshRoom.expiresAt - Date.now()),
+              otherTyping: Date.now() < (freshRoom.typingAdminUntil || 0),
               messageCount: freshRoom.messages.length,
-              messagesHtml: renderChatMessagesHtml(freshRoom.messages, "client"),
+              lastMsgId: last ? last.id : "",
+              lastSender: last ? last.sender : "",
+              messagesHtml: renderChatMessagesHtml(freshRoom.messages, "client", freshRoom.token),
             },
             respHeaders
           );
@@ -2470,6 +2694,27 @@ export function createAppServer(options = {}) {
       }
     }
 
+    // Ping "Digitando..." do Admin: POST /admin/<token>/api/chat-typing
+    const adminTypingMatch = /^\/admin\/([A-Za-z0-9_-]{20,64})\/api\/chat-typing$/.exec(pathname);
+    if (adminTypingMatch && method === "POST") {
+      const adminSession = adminSessions.get(adminTypingMatch[1]);
+      if (!adminSession) {
+        sendJson(res, 403, { expired: true }, respHeaders);
+        return;
+      }
+      try {
+        const params = await readFormBody(req, 1024);
+        if (safeEqual(adminSession.csrf, params.get("csrf") || "")) {
+          const room = getValidChatRoom((params.get("chat_token") || "").trim());
+          if (room) room.typingAdminUntil = Date.now() + TYPING_TTL_MS;
+        }
+      } catch {
+        // Ignora ping inválido
+      }
+      sendJson(res, 200, { ok: true }, respHeaders);
+      return;
+    }
+
     // API tempo real do Painel Admin: GET /admin/<token>/api/live
     const adminLiveMatch = /^\/admin\/([A-Za-z0-9_-]{20,64})\/api\/live$/.exec(pathname);
     if (adminLiveMatch && method === "GET") {
@@ -2506,11 +2751,16 @@ export function createAppServer(options = {}) {
         if (room) {
           room.unreadByAdmin = 0;
           payload.counts = getAdminCounts();
+          const last = room.messages[room.messages.length - 1];
+          const adminCtx = { basePath: `/admin/${adminToken}`, csrf: adminSession.csrf };
           payload.chat = {
             exists: true,
             remainingText: `Expira em ${formatRemaining(room.expiresAt - Date.now())}`,
+            otherTyping: Date.now() < (room.typingClientUntil || 0),
             messageCount: room.messages.length,
-            messagesHtml: renderChatMessagesHtml(room.messages, "admin"),
+            lastMsgId: last ? last.id : "",
+            lastSender: last ? last.sender : "",
+            messagesHtml: renderChatMessagesHtml(room.messages, "admin", room.token, adminCtx),
           };
         } else if (selectedChatToken) {
           payload.chat = { exists: false };
@@ -2529,7 +2779,7 @@ export function createAppServer(options = {}) {
 
     // Painel autenticado do Admin (6 páginas separadas, sem limite de tempo)
     const adminMatch =
-      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|exportar-pedidos|exportar-catalogo|gerar-link|revogar-link|status-pedido|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|encerrar-chat|adicionar-produto|editar-produto|remover-produto|importar-catalogo|adicionar-cupom|remover-cupom|salvar-config|sair))?(?:\/([A-Za-z0-9_-]{20,64}))?$/.exec(
+      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|exportar-pedidos|exportar-catalogo|gerar-link|revogar-link|status-pedido|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|chat-enviar-link|chat-apagar-msg|chat-limpar|chat-estender|encerrar-chat|adicionar-produto|editar-produto|remover-produto|importar-catalogo|adicionar-cupom|remover-cupom|salvar-config|sair))?(?:\/([A-Za-z0-9_-]{20,64}))?$/.exec(
         pathname
       );
     if (adminMatch) {
@@ -2671,7 +2921,8 @@ export function createAppServer(options = {}) {
       if (!pageSegments.has(action) && method === "POST") {
         let params;
         try {
-          params = await readFormBody(req);
+          const limit = action === "chat-enviar" ? MAX_CHAT_BODY_BYTES : MAX_BODY_BYTES;
+          params = await readFormBody(req, limit);
         } catch {
           res.writeHead(413, respHeaders);
           res.end();
@@ -2748,9 +2999,10 @@ export function createAppServer(options = {}) {
           const isLiveAjax = req.headers["x-live"] === "1";
           const chatToken = (params.get("chat_token") || "").trim();
           const msgText = (params.get("message") || "").trim();
+          const imageData = (params.get("image_data") || "").trim();
           const room = getValidChatRoom(chatToken);
-          if (room && msgText) {
-            appendChatMessage(room, "admin", "Atendimento", msgText);
+          if (room) {
+            appendChatMessage(room, "admin", "Atendimento", msgText, { imageData });
             room.unreadByAdmin = 0;
           }
           if (isLiveAjax) {
@@ -2759,14 +3011,19 @@ export function createAppServer(options = {}) {
               return;
             }
             const chatsSorted = [...activeChats.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+            const last = room.messages[room.messages.length - 1];
+            const adminCtx = { basePath: `/admin/${adminToken}`, csrf: adminSession.csrf };
             sendJson(
               res,
               200,
               {
                 ok: true,
                 remainingText: `Expira em ${formatRemaining(room.expiresAt - Date.now())}`,
+                otherTyping: Date.now() < (room.typingClientUntil || 0),
                 messageCount: room.messages.length,
-                messagesHtml: renderChatMessagesHtml(room.messages, "admin"),
+                lastMsgId: last ? last.id : "",
+                lastSender: last ? last.sender : "",
+                messagesHtml: renderChatMessagesHtml(room.messages, "admin", room.token, adminCtx),
                 sidebarCount: chatsSorted.length,
                 sidebarHtml: renderChatSidebarHtml(adminToken, chatsSorted, chatToken),
                 counts: getAdminCounts(),
@@ -2774,6 +3031,87 @@ export function createAppServer(options = {}) {
               respHeaders
             );
             return;
+          }
+          res.writeHead(303, { ...respHeaders, Location: room ? `/admin/${adminToken}/chat/${chatToken}` : `/admin/${adminToken}/chat` });
+          res.end();
+          return;
+        }
+
+        if (action === "chat-enviar-link") {
+          const chatToken = (params.get("chat_token") || "").trim();
+          const room = getValidChatRoom(chatToken);
+          if (room) {
+            const created = createEphemeralLink(DEFAULT_TTL_MINUTES, room.clientName);
+            if (created) {
+              appendChatMessage(
+                room,
+                "admin",
+                "Atendimento",
+                "Enviei seu link exclusivo de encomenda (válido por 2 minutos):",
+                {
+                  actionUrl: `/pedido/${created.token}`,
+                  actionLabel: "Abrir link de encomenda (2 min)",
+                }
+              );
+              adminSession.flash = { type: "ok", message: "Link de encomenda (2 min) enviado direto no chat." };
+            }
+          }
+          res.writeHead(303, { ...respHeaders, Location: room ? `/admin/${adminToken}/chat/${chatToken}` : `/admin/${adminToken}/chat` });
+          res.end();
+          return;
+        }
+
+        if (action === "chat-apagar-msg") {
+          const isLiveAjax = req.headers["x-live"] === "1";
+          const chatToken = (params.get("chat_token") || "").trim();
+          const msgId = (params.get("msg_id") || "").trim();
+          const room = getValidChatRoom(chatToken);
+          if (room) {
+            deleteSingleChatMessage(room, msgId);
+          }
+          if (isLiveAjax) {
+            if (!room) {
+              sendJson(res, 410, { expired: true }, respHeaders);
+              return;
+            }
+            const chatsSorted = [...activeChats.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+            const adminCtx = { basePath: `/admin/${adminToken}`, csrf: adminSession.csrf };
+            sendJson(
+              res,
+              200,
+              {
+                ok: true,
+                messageCount: room.messages.length,
+                messagesHtml: renderChatMessagesHtml(room.messages, "admin", room.token, adminCtx),
+                sidebarHtml: renderChatSidebarHtml(adminToken, chatsSorted, chatToken),
+              },
+              respHeaders
+            );
+            return;
+          }
+          res.writeHead(303, { ...respHeaders, Location: room ? `/admin/${adminToken}/chat/${chatToken}` : `/admin/${adminToken}/chat` });
+          res.end();
+          return;
+        }
+
+        if (action === "chat-limpar") {
+          const chatToken = (params.get("chat_token") || "").trim();
+          const room = getValidChatRoom(chatToken);
+          if (room) {
+            clearChatMessages(room);
+            adminSession.flash = { type: "ok", message: "Histórico desta conversa limpo da RAM." };
+          }
+          res.writeHead(303, { ...respHeaders, Location: room ? `/admin/${adminToken}/chat/${chatToken}` : `/admin/${adminToken}/chat` });
+          res.end();
+          return;
+        }
+
+        if (action === "chat-estender") {
+          const chatToken = (params.get("chat_token") || "").trim();
+          const room = getValidChatRoom(chatToken);
+          if (room) {
+            extendChatRoom(room, 60);
+            adminSession.flash = { type: "ok", message: "Tempo da sala estendido em +1 hora." };
           }
           res.writeHead(303, { ...respHeaders, Location: room ? `/admin/${adminToken}/chat/${chatToken}` : `/admin/${adminToken}/chat` });
           res.end();
