@@ -40,7 +40,7 @@ const MAX_BODY_BYTES = 32768;
 
 const PRIVACY_HEADERS = {
   "Content-Security-Policy":
-    "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none';",
+    "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none';",
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
@@ -220,7 +220,13 @@ function getResponseHeaders(req, publicUrl) {
 }
 
 function renderLayout(title, bodyHtml, options = {}) {
-  const { headerLabel = "", headerRightHtml = "", wide = false, centered = false } = options;
+  const {
+    headerLabel = "",
+    headerRightHtml = "",
+    wide = false,
+    centered = false,
+    liveConfig = null,
+  } = options;
 
   const headerHtml = headerLabel
     ? `<header class="site-header">
@@ -234,6 +240,15 @@ function renderLayout(title, bodyHtml, options = {}) {
   const mainClass = centered
     ? "page-centered"
     : `page-main container${wide ? " container-wide" : ""}`;
+
+  const bodyAttrs = liveConfig
+    ? Object.entries(liveConfig)
+        .filter(([, val]) => val !== undefined && val !== null && val !== "")
+        .map(([k, v]) => ` data-${k}="${escapeHtml(v)}"`)
+        .join("")
+    : "";
+
+  const scriptTag = liveConfig ? '\n  <script src="/assets/live.js" defer></script>' : "";
 
   return `<!DOCTYPE html>
 <html lang="pt-BR">
@@ -251,9 +266,9 @@ function renderLayout(title, bodyHtml, options = {}) {
   <link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
   <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png">
   <link rel="manifest" href="/assets/manifest.webmanifest">
-  <link rel="stylesheet" href="/assets/style.css">
+  <link rel="stylesheet" href="/assets/style.css">${scriptTag}
 </head>
-<body>
+<body${bodyAttrs}>
   ${headerHtml}
   <main class="${mainClass}">
     ${bodyHtml}
@@ -453,12 +468,12 @@ function buildOrdersTxtReport(ordersList) {
   return lines.join("\n") + "\n";
 }
 
-function renderAdminShell(adminToken, adminSession, activeTab, counts, contentHtml, flash = null) {
+function renderAdminShell(adminToken, adminSession, activeTab, counts, contentHtml, flash = null, extraLive = {}) {
   const basePath = `/admin/${adminToken}`;
   const currentHref = activeTab === "links" ? basePath : `${basePath}/${activeTab}`;
 
   const headerRight = `
-    <span class="badge"><span class="status-dot" aria-hidden="true"></span>Sessão ativa</span>
+    <span class="badge"><span class="status-dot" aria-hidden="true"></span>Tempo real</span>
     <a class="button sm" href="${escapeHtml(currentHref)}">Atualizar</a>
     <form method="POST" action="${escapeHtml(basePath)}/sair">
       <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
@@ -480,7 +495,7 @@ function renderAdminShell(adminToken, adminSession, activeTab, counts, contentHt
         .map((tab) => {
           const isActive = tab.id === activeTab;
           const badgeClass = tab.highlight ? "tab-count tab-count-alert" : "tab-count";
-          const badge = tab.count !== null ? `<span class="${badgeClass}">${escapeHtml(tab.count)}</span>` : "";
+          const badge = tab.count !== null ? `<span class="${badgeClass}" data-tab-count="${escapeHtml(tab.id)}">${escapeHtml(tab.count)}</span>` : "";
           return `<a class="admin-tab${isActive ? " active" : ""}" href="${escapeHtml(tab.href)}"${isActive ? ' aria-current="page"' : ""}>${escapeHtml(tab.label)}${badge}</a>`;
         })
         .join("")}
@@ -503,7 +518,17 @@ function renderAdminShell(adminToken, adminSession, activeTab, counts, contentHt
   return renderLayout(
     pageTitleMap[activeTab] || "App Natal · Painel",
     `${navHtml}${flashBanner}${contentHtml}`,
-    { headerLabel: "App Natal", headerRightHtml: headerRight, wide: true }
+    {
+      headerLabel: "App Natal",
+      headerRightHtml: headerRight,
+      wide: true,
+      liveConfig: {
+        "live-mode": "admin",
+        "live-endpoint": `${basePath}/api/live`,
+        "live-tab": activeTab,
+        ...extraLive,
+      },
+    }
   );
 }
 
@@ -537,6 +562,85 @@ function renderChatMessagesHtml(messages, viewerRole) {
     .join("");
 }
 
+function renderChatSidebarHtml(adminToken, chatsList, selectedToken = "") {
+  const chatBase = `/admin/${adminToken}/chat`;
+  if (chatsList.length === 0) {
+    return `<div class="empty-state">Nenhuma conversa ativa. Crie uma conversa acima ou receba uma encomenda.</div>`;
+  }
+  return chatsList
+    .map((room) => {
+      const isSelected = selectedToken && selectedToken === room.token;
+      const lastMsg = room.messages[room.messages.length - 1];
+      const preview = lastMsg ? lastMsg.text.slice(0, 48) : "Conversa iniciada";
+      const unreadPill =
+        room.unreadByAdmin > 0
+          ? `<span class="chat-unread">${escapeHtml(room.unreadByAdmin)}</span>`
+          : "";
+      const title = room.clientName || (room.orderCode ? `Pedido ${room.orderCode}` : "Cliente");
+      return `
+      <a class="chat-thread${isSelected ? " active" : ""}" href="${escapeHtml(chatBase)}/${escapeHtml(room.token)}">
+        <span class="chat-avatar" aria-hidden="true">${escapeHtml(getAvatarInitial(title))}</span>
+        <span class="chat-thread-body">
+          <span class="chat-thread-top">
+            <strong>${escapeHtml(title)}</strong>
+            <span class="muted-small">${escapeHtml(formatRemaining(room.expiresAt - Date.now()))}</span>
+          </span>
+          <span class="chat-thread-bottom">
+            <span class="chat-preview">${escapeHtml(preview)}</span>
+            ${unreadPill}
+          </span>
+        </span>
+      </a>`;
+    })
+    .join("");
+}
+
+function renderActiveLinksCardsHtml(adminToken, adminSession, activeLinksList, settingsObj, publicOrigin) {
+  const basePath = `/admin/${adminToken}`;
+  if (activeLinksList.length === 0) {
+    return `<div class="empty-state">Nenhum link ativo no momento. Gere um link acima para enviar ao cliente.</div>`;
+  }
+  return activeLinksList
+    .map((link) => {
+      const fullUrl = `${publicOrigin}/pedido/${link.token}`;
+      const inviteText = buildInviteMessage(link.label, fullUrl, link.ttlMinutes, link.inviteTemplate, settingsObj);
+      const waUrl = buildWhatsAppUrl(inviteText, link.phone);
+      const labelBadge = link.label
+        ? `<span class="badge badge-neutral">${escapeHtml(link.label)}</span>`
+        : "";
+      const viewBadge =
+        link.views > 0
+          ? `<span class="badge badge-amber">Aberto (${escapeHtml(link.views)}x)</span>`
+          : `<span class="badge badge-neutral">Aguardando acesso</span>`;
+      return `
+      <article class="item-card">
+        <div class="item-card-head">
+          <div class="section-heading">
+            <span class="badge"><span class="status-dot" aria-hidden="true"></span>${formatRemaining(link.expiresAt - Date.now())}</span>
+            ${labelBadge}
+            ${viewBadge}
+          </div>
+          <span class="muted-small">${escapeHtml(formatDurationLabel(link.ttlMinutes))}</span>
+        </div>
+        <span class="invite-caption">Mensagem de convite (clique para selecionar tudo):</span>
+        <pre class="invite-box">${escapeHtml(inviteText)}</pre>
+        <div class="copy-line">
+          <code>${escapeHtml(fullUrl)}</code>
+        </div>
+        <div class="card-actions">
+          <a class="button sm primary" href="${escapeHtml(waUrl)}" target="_blank" rel="noreferrer noopener">WhatsApp</a>
+          <a class="button sm" href="/pedido/${escapeHtml(link.token)}" target="_blank" rel="noreferrer">Abrir</a>
+          <form method="POST" action="${escapeHtml(basePath)}/revogar-link">
+            <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+            <input type="hidden" name="token" value="${escapeHtml(link.token)}">
+            <button class="button sm danger" type="submit">Apagar link</button>
+          </form>
+        </div>
+      </article>`;
+    })
+    .join("");
+}
+
 function renderAdminChatPage(
   adminToken,
   adminSession,
@@ -548,36 +652,7 @@ function renderAdminChatPage(
 ) {
   const basePath = `/admin/${adminToken}`;
   const chatBase = `${basePath}/chat`;
-
-  const sidebarHtml =
-    chatsList.length === 0
-      ? `<div class="empty-state">Nenhuma conversa ativa. Crie uma conversa acima ou receba uma encomenda.</div>`
-      : chatsList
-          .map((room) => {
-            const isSelected = selectedChat && selectedChat.token === room.token;
-            const lastMsg = room.messages[room.messages.length - 1];
-            const preview = lastMsg ? lastMsg.text.slice(0, 48) : "Conversa iniciada";
-            const unreadPill =
-              room.unreadByAdmin > 0
-                ? `<span class="chat-unread">${escapeHtml(room.unreadByAdmin)}</span>`
-                : "";
-            const title = room.clientName || (room.orderCode ? `Pedido ${room.orderCode}` : "Cliente");
-            return `
-            <a class="chat-thread${isSelected ? " active" : ""}" href="${escapeHtml(chatBase)}/${escapeHtml(room.token)}">
-              <span class="chat-avatar" aria-hidden="true">${escapeHtml(getAvatarInitial(title))}</span>
-              <span class="chat-thread-body">
-                <span class="chat-thread-top">
-                  <strong>${escapeHtml(title)}</strong>
-                  <span class="muted-small">${escapeHtml(formatRemaining(room.expiresAt - Date.now()))}</span>
-                </span>
-                <span class="chat-thread-bottom">
-                  <span class="chat-preview">${escapeHtml(preview)}</span>
-                  ${unreadPill}
-                </span>
-              </span>
-            </a>`;
-          })
-          .join("");
+  const sidebarHtml = renderChatSidebarHtml(adminToken, chatsList, selectedChat ? selectedChat.token : "");
 
   let mainChatHtml = `
     <div class="chat-placeholder">
@@ -602,12 +677,11 @@ function renderAdminChatPage(
               <strong>${escapeHtml(roomTitle)}</strong>
               <div class="chat-peer-sub">
                 ${selectedChat.orderCode ? `<code>${escapeHtml(selectedChat.orderCode)}</code> · ` : ""}
-                <span class="muted-small">Expira em ${formatRemaining(selectedChat.expiresAt - Date.now())}</span>
+                <span class="muted-small" data-chat-remaining>Expira em ${formatRemaining(selectedChat.expiresAt - Date.now())}</span>
               </div>
             </div>
           </div>
           <div class="card-actions-inline">
-            <a class="button sm" href="${escapeHtml(chatBase)}/${escapeHtml(selectedChat.token)}">Atualizar</a>
             <a class="button sm" href="${escapeHtml(waShareUrl)}" target="_blank" rel="noreferrer noopener">Enviar link</a>
             <form method="POST" action="${escapeHtml(basePath)}/encerrar-chat">
               <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
@@ -624,11 +698,11 @@ function renderAdminChatPage(
           </div>
         </details>
 
-        <div class="chat-messages">
+        <div class="chat-messages" data-chat-messages data-msg-count="${selectedChat.messages.length}">
           ${renderChatMessagesHtml(selectedChat.messages, "admin")}
         </div>
 
-        <form class="chat-composer" method="POST" action="${escapeHtml(basePath)}/chat-enviar">
+        <form class="chat-composer" data-live-chat-form method="POST" action="${escapeHtml(basePath)}/chat-enviar">
           <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
           <input type="hidden" name="chat_token" value="${escapeHtml(selectedChat.token)}">
           <input name="message" type="text" maxlength="500" autocomplete="off" placeholder="Digite uma mensagem..." required>
@@ -643,7 +717,7 @@ function renderAdminChatPage(
         <div class="chat-sidebar-head">
           <div class="section-heading">
             <h2>Conversas</h2>
-            <span class="count-pill">${chatsList.length}</span>
+            <span class="count-pill" data-chat-sidebar-count>${chatsList.length}</span>
           </div>
         </div>
 
@@ -669,7 +743,7 @@ function renderAdminChatPage(
           </form>
         </details>
 
-        <div class="chat-thread-list">
+        <div class="chat-thread-list" data-chat-sidebar>
           ${sidebarHtml}
         </div>
       </aside>
@@ -679,7 +753,9 @@ function renderAdminChatPage(
       </section>
     </div>`;
 
-  return renderAdminShell(adminToken, adminSession, "chat", counts, body, flash);
+  return renderAdminShell(adminToken, adminSession, "chat", counts, body, flash, {
+    "live-chat-token": selectedChat ? selectedChat.token : "",
+  });
 }
 
 function renderCustomerChatPage(room, errorMsg = "") {
@@ -699,26 +775,32 @@ function renderCustomerChatPage(room, errorMsg = "") {
               <strong>Atendimento · App Natal</strong>
               <div class="chat-peer-sub">
                 ${room.orderCode ? `<code>${escapeHtml(room.orderCode)}</code> · ` : ""}
-                <span class="badge"><span class="status-dot" aria-hidden="true"></span>${formatRemaining(room.expiresAt - Date.now())}</span>
+                <span class="badge"><span class="status-dot" aria-hidden="true"></span><span data-chat-remaining>${formatRemaining(room.expiresAt - Date.now())}</span></span>
               </div>
             </div>
           </div>
-          <a class="button sm" href="${escapeHtml(roomPath)}">Atualizar</a>
+          <span class="muted-small">Tempo real</span>
         </div>
 
         ${errorBanner}
 
-        <div class="chat-messages">
+        <div class="chat-messages" data-chat-messages data-msg-count="${room.messages.length}">
           ${renderChatMessagesHtml(room.messages, "client")}
         </div>
 
-        <form class="chat-composer" method="POST" action="${escapeHtml(roomPath)}">
+        <form class="chat-composer" data-live-chat-form method="POST" action="${escapeHtml(roomPath)}">
           <input type="hidden" name="csrf" value="${escapeHtml(room.clientCsrf)}">
           <input name="message" type="text" maxlength="500" autocomplete="off" placeholder="Escreva sua mensagem..." required>
           <button class="button primary" type="submit">Enviar</button>
         </form>
       </div>
-    </section>`
+    </section>`,
+    {
+      liveConfig: {
+        "live-mode": "client-chat",
+        "live-endpoint": `${roomPath}/api/messages`,
+      },
+    }
   );
 }
 
@@ -780,62 +862,21 @@ function renderAdminLinksPage(
       })()
     : "";
 
-  const linksHtml =
-    activeLinksList.length === 0
-      ? `<div class="empty-state">Nenhum link ativo no momento. Gere um link acima para enviar ao cliente.</div>`
-      : activeLinksList
-          .map((link) => {
-            const fullUrl = `${publicOrigin}/pedido/${link.token}`;
-            const inviteText = buildInviteMessage(link.label, fullUrl, link.ttlMinutes, link.inviteTemplate, settingsObj);
-            const waUrl = buildWhatsAppUrl(inviteText, link.phone);
-            const labelBadge = link.label
-              ? `<span class="badge badge-neutral">${escapeHtml(link.label)}</span>`
-              : "";
-            const viewBadge =
-              link.views > 0
-                ? `<span class="badge badge-amber">Aberto (${escapeHtml(link.views)}x)</span>`
-                : `<span class="badge badge-neutral">Aguardando acesso</span>`;
-            return `
-            <article class="item-card">
-              <div class="item-card-head">
-                <div class="section-heading">
-                  <span class="badge"><span class="status-dot" aria-hidden="true"></span>${formatRemaining(link.expiresAt - Date.now())}</span>
-                  ${labelBadge}
-                  ${viewBadge}
-                </div>
-                <span class="muted-small">${escapeHtml(formatDurationLabel(link.ttlMinutes))}</span>
-              </div>
-              <span class="invite-caption">Mensagem de convite (clique para selecionar tudo):</span>
-              <pre class="invite-box">${escapeHtml(inviteText)}</pre>
-              <div class="copy-line">
-                <code>${escapeHtml(fullUrl)}</code>
-              </div>
-              <div class="card-actions">
-                <a class="button sm primary" href="${escapeHtml(waUrl)}" target="_blank" rel="noreferrer noopener">WhatsApp</a>
-                <a class="button sm" href="/pedido/${escapeHtml(link.token)}" target="_blank" rel="noreferrer">Abrir</a>
-                <form method="POST" action="${escapeHtml(basePath)}/revogar-link">
-                  <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
-                  <input type="hidden" name="token" value="${escapeHtml(link.token)}">
-                  <button class="button sm danger" type="submit">Apagar link</button>
-                </form>
-              </div>
-            </article>`;
-          })
-          .join("");
+  const linksHtml = renderActiveLinksCardsHtml(adminToken, adminSession, activeLinksList, settingsObj, publicOrigin);
 
   const body = `
     <section class="stats-grid" aria-label="Resumo">
       <div class="stat-card">
         <span class="stat-label">Links ativos</span>
-        <span class="stat-value accent">${activeLinksList.length}</span>
+        <span class="stat-value accent" data-stat="links">${activeLinksList.length}</span>
       </div>
       <div class="stat-card">
         <span class="stat-label">Encomendas em RAM</span>
-        <span class="stat-value">${ordersList.length}</span>
+        <span class="stat-value" data-stat="orders">${ordersList.length}</span>
       </div>
       <div class="stat-card">
         <span class="stat-label">Faturamento em RAM</span>
-        <span class="stat-value accent">${escapeHtml(formatBrl(totalRevenue))}</span>
+        <span class="stat-value accent" data-stat="revenue">${escapeHtml(formatBrl(totalRevenue))}</span>
       </div>
     </section>
 
@@ -892,10 +933,10 @@ function renderAdminLinksPage(
       <div class="panel-head">
         <div class="section-heading">
           <h2>Links ativos</h2>
-          <span class="count-pill">${activeLinksList.length}</span>
+          <span class="count-pill" data-active-links-count>${activeLinksList.length}</span>
         </div>
       </div>
-      <div class="stack-list">
+      <div class="stack-list" data-active-links-list>
         ${linksHtml}
       </div>
     </section>`;
@@ -1090,17 +1131,21 @@ function renderAdminOrdersPage(
     <section class="stats-grid" aria-label="Resumo das encomendas">
       <div class="stat-card">
         <span class="stat-label">Total de encomendas</span>
-        <span class="stat-value">${ordersList.length}</span>
+        <span class="stat-value" data-stat="orders">${ordersList.length}</span>
       </div>
       <div class="stat-card">
         <span class="stat-label">Novas pendentes</span>
-        <span class="stat-value accent">${newCount}</span>
+        <span class="stat-value accent" data-stat="newOrders">${newCount}</span>
       </div>
       <div class="stat-card">
         <span class="stat-label">Faturamento em RAM</span>
-        <span class="stat-value accent">${escapeHtml(formatBrl(totalRevenue))}</span>
+        <span class="stat-value accent" data-stat="revenue">${escapeHtml(formatBrl(totalRevenue))}</span>
       </div>
     </section>
+    <div id="live-new-orders-banner" class="live-banner" hidden>
+      <span>Nova encomenda recebida!</span>
+      <a class="button sm primary" href="${escapeHtml(ordersHref)}">Carregar agora</a>
+    </div>
 
     ${rankingHtml}
 
@@ -1125,7 +1170,8 @@ function renderAdminOrdersPage(
     "encomendas",
     counts,
     body,
-    flash
+    flash,
+    { "live-orders-count": String(ordersList.length) }
   );
 }
 
@@ -1621,6 +1667,16 @@ function renderNotFoundPage() {
   );
 }
 
+function sendJson(res, statusCode, payload, baseHeaders = PRIVACY_HEADERS) {
+  const body = Buffer.from(JSON.stringify(payload), "utf8");
+  res.writeHead(statusCode, {
+    ...baseHeaders,
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": String(body.length),
+  });
+  res.end(body);
+}
+
 function sendHtml(res, statusCode, html, method = "GET", baseHeaders = PRIVACY_HEADERS) {
   const body = Buffer.from(html, "utf8");
   res.writeHead(statusCode, {
@@ -1668,6 +1724,7 @@ function serveStaticAsset(req, res, pathname, baseHeaders = PRIVACY_HEADERS) {
   const ext = path.extname(filePath).toLowerCase();
   const mimeMap = {
     ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
     ".txt": "text/plain; charset=utf-8",
     ".svg": "image/svg+xml",
     ".png": "image/png",
@@ -2042,13 +2099,40 @@ export function createAppServer(options = {}) {
       return;
     }
 
+    // API tempo real da Sala de Chat do Cliente: GET /chat/<token>/api/messages
+    const chatApiMatch = /^\/chat\/([A-Za-z0-9_-]{20,64})\/api\/messages$/.exec(pathname);
+    if (chatApiMatch && method === "GET") {
+      const room = getValidChatRoom(chatApiMatch[1]);
+      if (!room) {
+        sendJson(res, 410, { expired: true }, respHeaders);
+        return;
+      }
+      sendJson(
+        res,
+        200,
+        {
+          expired: false,
+          remainingText: formatRemaining(room.expiresAt - Date.now()),
+          messageCount: room.messages.length,
+          messagesHtml: renderChatMessagesHtml(room.messages, "client"),
+        },
+        respHeaders
+      );
+      return;
+    }
+
     // Sala de Chat do Cliente: /chat/<token>
     const chatMatch = /^\/chat\/([A-Za-z0-9_-]{20,64})$/.exec(pathname);
     if (chatMatch) {
       const chatToken = chatMatch[1];
+      const isLiveAjax = req.headers["x-live"] === "1";
       const room = getValidChatRoom(chatToken);
       if (!room) {
-        sendHtml(res, 410, renderChatExpiredPage(), method, respHeaders);
+        if (isLiveAjax) {
+          sendJson(res, 410, { expired: true }, respHeaders);
+        } else {
+          sendHtml(res, 410, renderChatExpiredPage(), method, respHeaders);
+        }
         return;
       }
 
@@ -2062,28 +2146,46 @@ export function createAppServer(options = {}) {
         try {
           params = await readFormBody(req);
         } catch {
-          sendHtml(res, 413, renderCustomerChatPage(room, "Mensagem muito grande."), "GET", respHeaders);
+          if (isLiveAjax) sendJson(res, 413, { error: "Mensagem muito grande." }, respHeaders);
+          else sendHtml(res, 413, renderCustomerChatPage(room, "Mensagem muito grande."), "GET", respHeaders);
           return;
         }
 
         const freshRoom = getValidChatRoom(chatToken);
         if (!freshRoom) {
-          sendHtml(res, 410, renderChatExpiredPage(), "GET", respHeaders);
+          if (isLiveAjax) sendJson(res, 410, { expired: true }, respHeaders);
+          else sendHtml(res, 410, renderChatExpiredPage(), "GET", respHeaders);
           return;
         }
 
         if (!safeEqual(freshRoom.clientCsrf, params.get("csrf") || "")) {
-          sendHtml(res, 403, renderCustomerChatPage(freshRoom, "Sessão inválida. Atualize a página."), "GET", respHeaders);
+          if (isLiveAjax) sendJson(res, 403, { error: "Sessão inválida." }, respHeaders);
+          else sendHtml(res, 403, renderCustomerChatPage(freshRoom, "Sessão inválida. Atualize a página."), "GET", respHeaders);
           return;
         }
 
         const msgText = (params.get("message") || "").trim();
         if (!msgText) {
-          sendHtml(res, 400, renderCustomerChatPage(freshRoom, "Digite uma mensagem antes de enviar."), "GET", respHeaders);
+          if (isLiveAjax) sendJson(res, 400, { error: "Digite uma mensagem." }, respHeaders);
+          else sendHtml(res, 400, renderCustomerChatPage(freshRoom, "Digite uma mensagem antes de enviar."), "GET", respHeaders);
           return;
         }
 
         appendChatMessage(freshRoom, "client", freshRoom.clientName || "Cliente", msgText);
+        if (isLiveAjax) {
+          sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              remainingText: formatRemaining(freshRoom.expiresAt - Date.now()),
+              messageCount: freshRoom.messages.length,
+              messagesHtml: renderChatMessagesHtml(freshRoom.messages, "client"),
+            },
+            respHeaders
+          );
+          return;
+        }
         res.writeHead(303, { ...respHeaders, Location: `/chat/${chatToken}` });
         res.end();
         return;
@@ -2368,6 +2470,63 @@ export function createAppServer(options = {}) {
       }
     }
 
+    // API tempo real do Painel Admin: GET /admin/<token>/api/live
+    const adminLiveMatch = /^\/admin\/([A-Za-z0-9_-]{20,64})\/api\/live$/.exec(pathname);
+    if (adminLiveMatch && method === "GET") {
+      const adminToken = adminLiveMatch[1];
+      const adminSession = adminSessions.get(adminToken);
+      if (!adminSession) {
+        sendJson(res, 403, { expired: true }, respHeaders);
+        return;
+      }
+      purgeAllExpired();
+      const queryIdx = (req.url || "").indexOf("?");
+      const q = queryIdx >= 0 ? new URLSearchParams((req.url || "").slice(queryIdx + 1)) : new URLSearchParams();
+      const tab = q.get("tab") || "links";
+      const selectedChatToken = q.get("chat") || "";
+
+      const ordersList = [...storedOrders.values()].reverse();
+      const totalRevenue = ordersList.reduce((acc, o) => acc + Number(o.total || 0), 0);
+      const newOrders = ordersList.filter((o) => o.status === "Novo").length;
+      const publicOrigin = getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride);
+
+      const payload = {
+        counts: getAdminCounts(),
+        stats: {
+          links: activeLinks.size,
+          orders: ordersList.length,
+          newOrders,
+          revenue: formatBrl(totalRevenue),
+        },
+      };
+
+      if (tab === "chat") {
+        const chatsSorted = [...activeChats.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+        const room = selectedChatToken ? getValidChatRoom(selectedChatToken) : null;
+        if (room) {
+          room.unreadByAdmin = 0;
+          payload.counts = getAdminCounts();
+          payload.chat = {
+            exists: true,
+            remainingText: `Expira em ${formatRemaining(room.expiresAt - Date.now())}`,
+            messageCount: room.messages.length,
+            messagesHtml: renderChatMessagesHtml(room.messages, "admin"),
+          };
+        } else if (selectedChatToken) {
+          payload.chat = { exists: false };
+        }
+        payload.sidebarCount = chatsSorted.length;
+        payload.sidebarHtml = renderChatSidebarHtml(adminToken, chatsSorted, selectedChatToken);
+      } else if (tab === "links") {
+        const linksList = [...activeLinks.values()].reverse();
+        payload.activeLinksCount = linksList.length;
+        payload.activeLinksHtml = renderActiveLinksCardsHtml(adminToken, adminSession, linksList, appSettings, publicOrigin);
+      }
+
+      sendJson(res, 200, payload, respHeaders);
+      return;
+    }
+
     // Painel autenticado do Admin (6 páginas separadas, sem limite de tempo)
     const adminMatch =
       /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|exportar-pedidos|exportar-catalogo|gerar-link|revogar-link|status-pedido|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|encerrar-chat|adicionar-produto|editar-produto|remover-produto|importar-catalogo|adicionar-cupom|remover-cupom|salvar-config|sair))?(?:\/([A-Za-z0-9_-]{20,64}))?$/.exec(
@@ -2586,12 +2745,35 @@ export function createAppServer(options = {}) {
         }
 
         if (action === "chat-enviar") {
+          const isLiveAjax = req.headers["x-live"] === "1";
           const chatToken = (params.get("chat_token") || "").trim();
           const msgText = (params.get("message") || "").trim();
           const room = getValidChatRoom(chatToken);
           if (room && msgText) {
             appendChatMessage(room, "admin", "Atendimento", msgText);
             room.unreadByAdmin = 0;
+          }
+          if (isLiveAjax) {
+            if (!room) {
+              sendJson(res, 410, { expired: true }, respHeaders);
+              return;
+            }
+            const chatsSorted = [...activeChats.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+            sendJson(
+              res,
+              200,
+              {
+                ok: true,
+                remainingText: `Expira em ${formatRemaining(room.expiresAt - Date.now())}`,
+                messageCount: room.messages.length,
+                messagesHtml: renderChatMessagesHtml(room.messages, "admin"),
+                sidebarCount: chatsSorted.length,
+                sidebarHtml: renderChatSidebarHtml(adminToken, chatsSorted, chatToken),
+                counts: getAdminCounts(),
+              },
+              respHeaders
+            );
+            return;
           }
           res.writeHead(303, { ...respHeaders, Location: room ? `/admin/${adminToken}/chat/${chatToken}` : `/admin/${adminToken}/chat` });
           res.end();

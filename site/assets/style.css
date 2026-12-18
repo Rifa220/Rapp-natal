@@ -1088,6 +1088,26 @@ h2 {
   align-items: center;
 }
 
+.live-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.8rem 1.1rem;
+  margin-bottom: 1.25rem;
+  border-radius: var(--radius);
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 0.92rem;
+}
+
+.live-banner[hidden] {
+  display: none;
+}
+
 .receipt-actions {
   margin-top: 1.25rem;
   display: flex;

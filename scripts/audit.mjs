@@ -9,6 +9,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+const ALLOWED_LOCAL_SCRIPTS = new Set(["assets/live.js", "assets\\live.js"]);
+
 const FORBIDDEN_EXTENSIONS = new Set([
   ".php", ".phtml", ".py", ".rb", ".pl", ".sh", ".bash", ".bat", ".cmd", ".ps1",
   ".exe", ".dll", ".so", ".sql", ".sqlite", ".sqlite3", ".db",
@@ -151,8 +153,18 @@ export function auditDirectory(targetDir, strictComments = true) {
         continue;
       }
 
-      if (FORBIDDEN_EXTENSIONS.has(ext)) {
+      if (FORBIDDEN_EXTENSIONS.has(ext) && !ALLOWED_LOCAL_SCRIPTS.has(relPath)) {
         errors.push(`[EXTENSÃO PROIBIDA] ${relPath} (extensão '${ext}' não permitida em site estático endurecido)`);
+        continue;
+      }
+
+      if (ALLOWED_LOCAL_SCRIPTS.has(relPath)) {
+        const jsContent = fs.readFileSync(fullPath, "utf8");
+        for (const [label, regex] of EXTERNAL_PATTERNS) {
+          if (regex.test(jsContent)) {
+            errors.push(`[RECURSO EXTERNO] ${relPath}: ${label}`);
+          }
+        }
         continue;
       }
 
@@ -291,8 +303,9 @@ export function auditServerCode(serverPath) {
     errors.push("[SERVER] Chamada de rede de saída detectada em server/app.mjs (proibido para evitar vazamento de IP)");
   }
 
-  if (/<\s*script\b/i.test(code)) {
-    errors.push("[SERVER] Tag <script> detectada nos templates de server/app.mjs");
+  const codeWithoutAllowedScriptTag = code.replaceAll('<script src="/assets/live.js" defer></script>', "");
+  if (/<\s*script\b/i.test(codeWithoutAllowedScriptTag)) {
+    errors.push("[SERVER] Tag <script> não autorizada detectada nos templates de server/app.mjs");
   }
 
   if (/\bstyle\s*=\s*["']/i.test(code)) {
