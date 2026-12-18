@@ -1,5 +1,6 @@
 .git
 dist
+launcher
 server/.admin-key.json
 *.bat
 *.ico

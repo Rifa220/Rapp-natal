@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#090b0f">
+  <title>App Natal · Carregando...</title>
+  <link rel="icon" type="image/svg+xml" href="../site/assets/logo.svg">
+  <style>
+    :root {
+      --bg: #090b0f;
+      --surface: #11151c;
+      --border: rgba(255, 255, 255, 0.08);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #34d399;
+      --accent-solid: #10b981;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background-color: var(--bg);
+      background-image: radial-gradient(ellipse 75% 50% at 50% 0%, rgba(16, 185, 129, 0.12), transparent 70%);
+      color: var(--text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+    }
+
+    .splash {
+      width: min(92vw, 380px);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 2.25rem 2rem;
+      text-align: center;
+      box-shadow: 0 24px 50px rgba(0, 0, 0, 0.45);
+      animation: fade-in 0.25s ease-out;
+    }
+
+    @keyframes fade-in {
+      from {
+        opacity: 0;
+        transform: translateY(8px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    .logo-wrap {
+      position: relative;
+      width: 84px;
+      height: 84px;
+      margin: 0 auto 1.35rem;
+      display: grid;
+      place-items: center;
+    }
+
+    .ring {
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      border: 3px solid rgba(52, 211, 153, 0.14);
+      border-top-color: var(--accent);
+      animation: spin 0.95s linear infinite;
+    }
+
+    @keyframes spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    .logo {
+      width: 54px;
+      height: 54px;
+      border-radius: 14px;
+      display: block;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 1.35rem;
+      letter-spacing: -0.02em;
+    }
+
+    .status {
+      margin: 0.55rem 0 1.35rem;
+      font-size: 0.92rem;
+      color: var(--muted);
+      min-height: 1.4em;
+    }
+
+    .bar {
+      width: 100%;
+      height: 5px;
+      background: rgba(255, 255, 255, 0.06);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      width: 42%;
+      height: 100%;
+      background: linear-gradient(90deg, var(--accent-solid), var(--accent));
+      border-radius: 999px;
+      animation: slide 1.3s ease-in-out infinite;
+    }
+
+    @keyframes slide {
+      0% {
+        transform: translateX(-110%);
+      }
+      100% {
+        transform: translateX(260%);
+      }
+    }
+
+    .fallback {
+      display: inline-block;
+      margin-top: 1.35rem;
+      font-size: 0.84rem;
+      color: var(--accent);
+      text-decoration: none;
+      opacity: 0.85;
+    }
+
+    .fallback:hover {
+      opacity: 1;
+      text-decoration: underline;
+    }
+  </style>
+</head>
+<body>
+  <main class="splash">
+    <div class="logo-wrap" aria-hidden="true">
+      <div class="ring"></div>
+      <img class="logo" src="../site/assets/logo.svg" alt="">
+    </div>
+    <h1>App Natal</h1>
+    <p id="status" class="status">Conectando ao painel...</p>
+    <div class="bar" aria-hidden="true">
+      <div class="bar-fill"></div>
+    </div>
+    <a class="fallback" href="https://rapp-natal.onrender.com/admin">Abrir manualmente</a>
+  </main>
+
+  <script>
+    (function () {
+      const TARGET_URL = "https://rapp-natal.onrender.com/admin";
+      const PROBE_URL = "https://rapp-natal.onrender.com/assets/logo.svg";
+      const statusEl = document.getElementById("status");
+      const startedAt = Date.now();
+      let done = false;
+
+      function updateStatus() {
+        if (done) return;
+        const sec = Math.floor((Date.now() - startedAt) / 1000);
+        if (sec >= 6) {
+          statusEl.textContent = "Acordando servidor na nuvem... (" + sec + "s)";
+        } else if (sec >= 2) {
+          statusEl.textContent = "Estabelecendo conexão segura... (" + sec + "s)";
+        }
+      }
+
+      const timer = setInterval(updateStatus, 1000);
+
+      function probe() {
+        if (done) return;
+        const img = new Image();
+        let settled = false;
+
+        const retryTimer = setTimeout(function () {
+          if (!settled && !done) {
+            settled = true;
+            probe();
+          }
+        }, 8000);
+
+        img.onload = function () {
+          if (settled || done) return;
+          settled = true;
+          done = true;
+          clearTimeout(retryTimer);
+          clearInterval(timer);
+          statusEl.textContent = "Conectado! Abrindo painel...";
+          window.location.replace(TARGET_URL);
+        };
+
+        img.onerror = function () {
+          if (settled || done) return;
+          settled = true;
+          clearTimeout(retryTimer);
+          setTimeout(probe, 1500);
+        };
+
+        img.src = PROBE_URL + "?t=" + Date.now();
+      }
+
+      probe();
+    })();
+  </script>
+</body>
+</html>

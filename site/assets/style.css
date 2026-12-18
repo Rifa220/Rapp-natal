@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #090b0f;
   --surface: #11151c;
   --surface-2: #171c26;
@@ -73,6 +74,7 @@ code {
 
 .page-main {
   padding: 2rem 0 4rem;
+  animation: page-enter 0.2s ease-out;
 }
 
 .page-centered {
@@ -81,6 +83,18 @@ code {
   align-items: center;
   justify-content: center;
   padding: 2rem 1.25rem;
+  animation: page-enter 0.2s ease-out;
+}
+
+@keyframes page-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 /* Header */
