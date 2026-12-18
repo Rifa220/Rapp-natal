@@ -1896,3 +1896,12 @@ h2 {
     text-align: left;
   }
 }
+
+.mp-diag-line {
+  margin-top: 0.5rem;
+  line-height: 1.45;
+}
+
+.mp-test-form {
+  margin-top: 0.7rem;
+}

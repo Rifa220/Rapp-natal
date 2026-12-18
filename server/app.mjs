@@ -177,6 +177,50 @@ export function buildPixBrCode({ pixKey, merchantName, merchantCity, amount, txi
   return payload + crc16Ccitt(payload);
 }
 
+function cleanEnvSecret(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/^["']+|["']+$/g, "")
+    .replace(/^Bearer\s+/i, "")
+    .trim();
+}
+
+function diagnoseMpTokenFormat(token) {
+  const t = cleanEnvSecret(token);
+  if (!t) return null;
+  if (/^(APP_USR|TEST)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t)) {
+    return "Você colou a Public Key (chave pública) em vez do Access Token! No Mercado Pago Developers → Credenciais de produção, copie o campo Access Token (mais longo, com números e letras).";
+  }
+  if (/^TEST-/i.test(t)) {
+    return "Você está usando um Access Token de TESTE (TEST-...). Para receber Pix real, copie o Access Token de PRODUÇÃO (APP_USR-...).";
+  }
+  if (!/^APP_USR-/i.test(t)) {
+    return "O valor em MP_ACCESS_TOKEN não parece um Access Token de Produção do Mercado Pago (deve começar com APP_USR-...).";
+  }
+  return null;
+}
+
+function formatMercadoPagoError(status, bodyJson, fallbackText = "") {
+  const cause0 = Array.isArray(bodyJson?.cause) && bodyJson.cause[0] ? bodyJson.cause[0] : null;
+  const code = String(cause0?.code ?? bodyJson?.status ?? status ?? "");
+  const rawMsg = String(cause0?.description || bodyJson?.message || bodyJson?.error || fallbackText || "").trim();
+  const low = rawMsg.toLowerCase();
+
+  if (status === 401 || low.includes("invalid_token") || low.includes("unauthorized")) {
+    return `Access Token inválido ou revogado (HTTP 401). Confira no Render se copiou o Access Token de Produção completo (não a Public Key). Detalhe: ${rawMsg || "unauthorized"}`;
+  }
+  if (code === "13253" || low.includes("key enabled") || low.includes("qr render") || low.includes("financial identity")) {
+    return `Sua conta Mercado Pago ainda não tem uma Chave Pix ativa cadastrada (código ${code || "13253"}). Cadastre uma chave Pix no app do Mercado Pago (Área Pix), aguarde ativar e teste novamente.`;
+  }
+  if (status === 403 || low.includes("policy") || low.includes("forbidden")) {
+    return `Permissão negada pelo Mercado Pago (HTTP 403). Verifique se as Credenciais de Produção foram ativadas na aplicação. Detalhe: ${rawMsg || "forbidden"}`;
+  }
+  if (low.includes("payer") && (low.includes("email") || low.includes("same") || low.includes("collector"))) {
+    return `E-mail do pagador rejeitado pelo Mercado Pago (${rawMsg}).`;
+  }
+  return `Erro do Mercado Pago (HTTP ${status || "?"}${code ? ` · cód. ${code}` : ""}): ${rawMsg || "resposta inválida"}`;
+}
+
 function verifyMercadoPagoSignature(req, dataId, webhookSecret) {
   if (!webhookSecret) return true;
   const xSig = String(req.headers["x-signature"] || "");
@@ -1679,16 +1723,27 @@ function renderAdminConfigPage(
   settingsObj,
   mpEnabled = false,
   publicOrigin = "",
-  flash = null
+  flash = null,
+  mpDiagnostic = null
 ) {
   const basePath = `/admin/${adminToken}`;
   const webhookUrl = publicOrigin ? `${publicOrigin}/webhook/mercadopago` : "/webhook/mercadopago";
+  const tokenWarn = mpDiagnostic?.tokenWarning || "";
+  const lastErr = mpDiagnostic?.lastError || "";
+  const lastOk = mpDiagnostic?.lastOkText || "";
 
   const mpStatusCard = mpEnabled
-    ? `<div class="alert alert-success">
-        <strong>Mercado Pago Pix Automático: ATIVO</strong>
+    ? `<div class="alert ${tokenWarn || lastErr ? "alert-error" : "alert-success"}">
+        <strong>Mercado Pago Pix Automático: ${tokenWarn ? "ATENÇÃO NO TOKEN" : lastErr ? "ATIVO COM ALERTA" : "ATIVO"}</strong>
         <div class="muted-small">Pagamentos aprovados liberam a encomenda automaticamente. URL do Webhook:</div>
         <div class="copy-line"><code>${escapeHtml(webhookUrl)}</code></div>
+        ${tokenWarn ? `<div class="muted-small mp-diag-line"><strong>Problema detectado no token:</strong> ${escapeHtml(tokenWarn)}</div>` : ""}
+        ${lastErr ? `<div class="muted-small mp-diag-line"><strong>Último erro do Mercado Pago:</strong> ${escapeHtml(lastErr)}</div>` : ""}
+        ${lastOk && !lastErr ? `<div class="muted-small mp-diag-line">${escapeHtml(lastOk)}</div>` : ""}
+        <form method="POST" action="${escapeHtml(basePath)}/testar-mp" class="mp-test-form">
+          <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+          <button class="button sm primary" type="submit">Testar conexão e Pix agora</button>
+        </form>
       </div>`
     : `<div class="alert alert-info">
         <strong>Mercado Pago Pix Automático: não configurado</strong>
@@ -2216,10 +2271,13 @@ export function createAppServer(options = {}) {
   const couponsPath = options.couponsPath || COUPONS_PATH;
   const fixedPlainKey = options.adminKey || process.env.ADMIN_KEY || null;
   const publicUrlOverride = (options.publicUrl ?? ENV_PUBLIC_URL).trim().replace(/\/+$/, "");
-  const mpAccessToken = (options.mpAccessToken ?? ENV_MP_ACCESS_TOKEN).trim();
-  const mpWebhookSecret = (options.mpWebhookSecret ?? ENV_MP_WEBHOOK_SECRET).trim();
+  const mpAccessToken = cleanEnvSecret(options.mpAccessToken ?? ENV_MP_ACCESS_TOKEN);
+  const mpWebhookSecret = cleanEnvSecret(options.mpWebhookSecret ?? ENV_MP_WEBHOOK_SECRET);
   const mpPayerEmail = (options.mpPayerEmail ?? ENV_MP_PAYER_EMAIL).trim();
   const mpFetch = options.mpFetch || globalThis.fetch;
+  const mpTokenWarning = diagnoseMpTokenFormat(mpAccessToken);
+  let lastMpError = "";
+  let lastMpOkText = "";
   const overrideTtlMs = options.overrideTtlMs ? Number(options.overrideTtlMs) : null;
   const orderTtlMs = Number(options.orderTtlMs ?? ORDER_TTL_MS);
 
@@ -2230,7 +2288,13 @@ export function createAppServer(options = {}) {
   async function createMercadoPagoPixCharge(orderCode, amount, clientName, publicOrigin) {
     if (!mpAccessToken || typeof mpFetch !== "function") return null;
     try {
-      const email = mpPayerEmail || `${orderCode.toLowerCase()}@appnatal.com`;
+      const cleanCode = String(orderCode || "pedido").toLowerCase().replace(/[^a-z0-9]/g, "") || "pedido";
+      const email =
+        mpPayerEmail ||
+        (/^TEST-/i.test(mpAccessToken) ? `test_user_${cleanCode}@testuser.com` : `pagador.${cleanCode}@appnatal.com`);
+      const nameParts = String(clientName || "Cliente AppNatal").trim().split(/\s+/).filter(Boolean);
+      const firstName = (nameParts[0] || "Cliente").slice(0, 40);
+      const lastName = (nameParts.slice(1).join(" ") || "AppNatal").slice(0, 40);
       const bodyObj = {
         transaction_amount: Number(amount.toFixed(2)),
         description: `Encomenda ${orderCode} - App Natal`,
@@ -2238,7 +2302,8 @@ export function createAppServer(options = {}) {
         external_reference: orderCode,
         payer: {
           email,
-          first_name: (clientName || "Cliente").slice(0, 40),
+          first_name: firstName,
+          last_name: lastName,
         },
       };
       if (publicOrigin && publicOrigin.startsWith("https://")) {
@@ -2250,14 +2315,28 @@ export function createAppServer(options = {}) {
         headers: {
           Authorization: `Bearer ${mpAccessToken}`,
           "Content-Type": "application/json",
-          "X-Idempotency-Key": orderCode,
+          "X-Idempotency-Key": crypto.randomUUID(),
         },
         body: JSON.stringify(bodyObj),
       });
-      if (!res.ok) return null;
-      const data = await res.json();
+      const rawText = await res.text();
+      let data = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+      if (!res.ok) {
+        lastMpError = formatMercadoPagoError(res.status, data, rawText.slice(0, 200));
+        process.stderr.write(`[MP Pix erro] ${lastMpError}\n`);
+        return null;
+      }
       const tx = data?.point_of_interaction?.transaction_data;
-      if (!data?.id || !tx?.qr_code) return null;
+      if (!data?.id || !tx?.qr_code) {
+        lastMpError = "Mercado Pago respondeu 200 mas não retornou QR Code Pix (verifique se a chave Pix está ativa na conta).";
+        process.stderr.write(`[MP Pix erro] ${lastMpError}\n`);
+        return null;
+      }
 
       let qrBuffer = null;
       if (typeof tx.qr_code_base64 === "string" && tx.qr_code_base64.length > 32) {
@@ -2266,13 +2345,71 @@ export function createAppServer(options = {}) {
           qrBuffer = buf;
         }
       }
+      lastMpError = "";
       return {
         mpPaymentId: String(data.id),
         pixBrCode: String(tx.qr_code),
         pixQrBuffer: qrBuffer,
       };
-    } catch {
+    } catch (err) {
+      lastMpError = `Falha de conexão com o Mercado Pago: ${String(err?.message || "erro de rede").slice(0, 140)}`;
+      process.stderr.write(`[MP Pix erro] ${lastMpError}\n`);
       return null;
+    }
+  }
+
+  async function testMercadoPagoConnection(publicOrigin) {
+    if (!mpAccessToken) {
+      return { ok: false, message: "Variável MP_ACCESS_TOKEN não configurada no servidor." };
+    }
+    if (mpTokenWarning) {
+      lastMpError = mpTokenWarning;
+      return { ok: false, message: mpTokenWarning };
+    }
+    try {
+      const meRes = await mpFetch(`${MP_API_BASE}/users/me`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${mpAccessToken}` },
+      });
+      const meText = await meRes.text();
+      let meJson = null;
+      try {
+        meJson = meText ? JSON.parse(meText) : null;
+      } catch {
+        meJson = null;
+      }
+      if (!meRes.ok) {
+        const msg = formatMercadoPagoError(meRes.status, meJson, meText.slice(0, 200));
+        lastMpError = msg;
+        return { ok: false, message: msg };
+      }
+
+      const testCode = `TST-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+      const charge = await createMercadoPagoPixCharge(testCode, 0.01, "Teste Conexao", publicOrigin);
+      if (!charge) {
+        return { ok: false, message: lastMpError || "Não foi possível gerar um Pix de teste no Mercado Pago." };
+      }
+      // Cancela imediatamente o Pix de teste (R$ 0,01) para não deixar cobrança aberta
+      try {
+        await mpFetch(`${MP_API_BASE}/v1/payments/${charge.mpPaymentId}`, {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${mpAccessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ status: "cancelled" }),
+        });
+      } catch {
+        // Ignora falha ao cancelar cobrança de teste
+      }
+      const nickname = meJson?.nickname ? ` (${meJson.nickname})` : "";
+      lastMpError = "";
+      lastMpOkText = `Teste OK! Conta conectada${nickname} e geração de QR Code Pix validada com sucesso.`;
+      return { ok: true, message: lastMpOkText };
+    } catch (err) {
+      const msg = `Erro de rede ao testar Mercado Pago: ${String(err?.message || "falha").slice(0, 140)}`;
+      lastMpError = msg;
+      return { ok: false, message: msg };
     }
   }
 
@@ -3371,7 +3508,7 @@ export function createAppServer(options = {}) {
 
     // Painel autenticado do Admin (6 páginas separadas, sem limite de tempo)
     const adminMatch =
-      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|exportar-pedidos|exportar-catalogo|gerar-link|revogar-link|status-pedido|pagamento-pedido|verificar-pix|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|chat-enviar-link|chat-apagar-msg|chat-limpar|chat-estender|encerrar-chat|adicionar-produto|editar-produto|remover-produto|importar-catalogo|adicionar-cupom|remover-cupom|salvar-config|sair))?(?:\/([A-Za-z0-9_-]{20,64}))?$/.exec(
+      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|exportar-pedidos|exportar-catalogo|gerar-link|revogar-link|status-pedido|pagamento-pedido|verificar-pix|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|chat-enviar-link|chat-apagar-msg|chat-limpar|chat-estender|encerrar-chat|adicionar-produto|editar-produto|remover-produto|importar-catalogo|adicionar-cupom|remover-cupom|salvar-config|testar-mp|sair))?(?:\/([A-Za-z0-9_-]{20,64}))?$/.exec(
         pathname
       );
     if (adminMatch) {
@@ -3482,7 +3619,11 @@ export function createAppServer(options = {}) {
           sendHtml(
             res,
             200,
-            renderAdminConfigPage(adminToken, adminSession, counts, appSettings, Boolean(mpAccessToken), publicOrigin, flash),
+            renderAdminConfigPage(adminToken, adminSession, counts, appSettings, Boolean(mpAccessToken), publicOrigin, flash, {
+              tokenWarning: mpTokenWarning,
+              lastError: lastMpError,
+              lastOkText: lastMpOkText,
+            }),
             method,
             respHeaders
           );
@@ -3943,6 +4084,18 @@ export function createAppServer(options = {}) {
             persistSettings();
             adminSession.flash = { type: "ok", message: "Configurações de pagamento (Pix/Entrega), WhatsApp e convite salvas." };
           }
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/config` });
+          res.end();
+          return;
+        }
+
+        if (action === "testar-mp") {
+          const publicOrigin = getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride);
+          const result = await testMercadoPagoConnection(publicOrigin);
+          adminSession.flash = {
+            type: result.ok ? "ok" : "error",
+            message: result.message,
+          };
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/config` });
           res.end();
           return;
