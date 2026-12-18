@@ -266,14 +266,28 @@ function renderAdminSetupPage(errorMsg = "") {
   );
 }
 
-function renderAdminLoginPage(errorMsg = "") {
+function renderAdminLoginPage(errorMsg = "", showLoader = false) {
   const errorBanner = errorMsg
     ? `<div class="alert alert-error" role="alert">${escapeHtml(errorMsg)}</div>`
     : "";
 
+  const loaderHtml =
+    showLoader && !errorMsg
+      ? `<div class="intro-loader" aria-hidden="true">
+          <div class="intro-loader-inner">
+            <div class="intro-logo-ring">
+              <div class="intro-spinner"></div>
+              <img class="intro-logo" src="/assets/logo.svg" alt="" width="44" height="44">
+            </div>
+            <span>Carregando...</span>
+          </div>
+        </div>`
+      : "";
+
   return renderLayout(
     "App Natal · Acesso",
-    `<section class="panel panel-narrow">
+    `${loaderHtml}
+    <section class="panel panel-narrow">
       <span class="badge"><span class="status-dot" aria-hidden="true"></span>Acesso Restrito</span>
       <h1>App Natal</h1>
       <p class="lead-small">
@@ -1348,9 +1362,15 @@ export function createAppServer(options = {}) {
 
     const pathname = (req.url || "/").split("?")[0];
 
-    // Healthcheck leve para hospedagens em nuvem (Render, Railway, Fly.io)
+    // Healthcheck leve para hospedagens em nuvem e tela de carregamento local
     if ((method === "GET" || method === "HEAD") && pathname === "/health") {
-      res.writeHead(200, { ...respHeaders, "Content-Type": "text/plain; charset=utf-8", "Content-Length": "2" });
+      res.writeHead(200, {
+        ...respHeaders,
+        "Cross-Origin-Resource-Policy": "cross-origin",
+        "Access-Control-Allow-Origin": "*",
+        "Content-Type": "text/plain; charset=utf-8",
+        "Content-Length": "2",
+      });
       res.end(method === "HEAD" ? undefined : "ok");
       return;
     }
@@ -1507,7 +1527,8 @@ export function createAppServer(options = {}) {
       }
 
       if (method === "GET" || method === "HEAD") {
-        sendHtml(res, 200, renderAdminLoginPage(), method, respHeaders);
+        const skipLoader = (req.url || "").includes("ready=1");
+        sendHtml(res, 200, renderAdminLoginPage("", !skipLoader), method, respHeaders);
         return;
       }
 
