@@ -2,5 +2,6 @@
   "appName": "App Natal",
   "deliveryFee": 10.0,
   "deliveryFeeLabel": "Taxa de entrega",
+  "whatsappNumber": "",
   "defaultInviteTemplate": "Olá, {nome}!\n\nSeu link exclusivo para fazer a encomenda já está disponível:\n{link}\n\nEste convite é pessoal, de uso único e válido por {tempo}."
 }

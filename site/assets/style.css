@@ -850,6 +850,17 @@ h2 {
   margin-top: 0.85rem;
 }
 
+.card-actions-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.receipt-actions {
+  margin-top: 1.25rem;
+}
+
 .empty-state {
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius);

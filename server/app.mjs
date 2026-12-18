@@ -67,6 +67,7 @@ function loadSettings(settingsPath = SETTINGS_PATH) {
     appName: "App Natal",
     deliveryFee: 0,
     deliveryFeeLabel: "Taxa de entrega",
+    whatsappNumber: "",
     defaultInviteTemplate:
       "Olá, {nome}!\n\nSeu link exclusivo para fazer a encomenda já está disponível:\n{link}\n\nEste convite é pessoal, de uso único e válido por {tempo}.",
   };
@@ -76,6 +77,16 @@ function loadSettings(settingsPath = SETTINGS_PATH) {
   } catch {
     return defaults;
   }
+}
+
+function sanitizePhoneDigits(raw) {
+  const digits = String(raw || "").replace(/\D/g, "").slice(0, 15);
+  if (!digits) return "";
+  // Se informar DDD + número brasileiro (10 ou 11 dígitos), prefixa 55 automaticamente
+  if (digits.length === 10 || digits.length === 11) {
+    return `55${digits}`;
+  }
+  return digits.length >= 8 ? digits : "";
 }
 
 function saveSettingsFile(settings, settingsPath = SETTINGS_PATH) {
@@ -322,8 +333,25 @@ function statusBadgeClass(status) {
   return "";
 }
 
-function buildWhatsAppUrl(text) {
-  return `https://wa.me/?text=${encodeURIComponent(text)}`;
+function buildWhatsAppUrl(text, phoneDigits = "") {
+  const cleanPhone = sanitizePhoneDigits(phoneDigits);
+  const base = cleanPhone ? `https://wa.me/${cleanPhone}` : "https://wa.me/";
+  return `${base}?text=${encodeURIComponent(text)}`;
+}
+
+function buildOrderWhatsAppMessage(order) {
+  const lines = [
+    `*Encomenda ${order.code}*`,
+    order.linkLabel ? `Cliente: ${order.linkLabel}` : null,
+    `Item: ${order.itemName}${order.variant ? ` (${order.variant})` : ""} × ${order.quantity}`,
+    order.deliveryFee > 0
+      ? `${order.deliveryFeeLabel}: ${order.deliveryFeeFormatted}`
+      : null,
+    `Total: ${order.totalFormatted}`,
+    `Endereço de entrega: ${order.deliveryAddress}`,
+    order.notes ? `Observações: ${order.notes}` : null,
+  ].filter(Boolean);
+  return lines.join("\n");
 }
 
 function renderAdminDashboard(
@@ -371,7 +399,8 @@ function renderAdminDashboard(
           newestLink.inviteTemplate,
           settingsObj
         );
-        const waUrl = buildWhatsAppUrl(inviteText);
+        const waUrl = buildWhatsAppUrl(inviteText, newestLink.phone);
+        const waBtnLabel = newestLink.phone ? "Enviar direto no WhatsApp" : "Escolher contato no WhatsApp";
         return `<div class="alert alert-success">
         <strong>Convite pronto para copiar e enviar (expira em ${formatRemaining(newestLink.expiresAt - Date.now())}):</strong>
         <pre class="invite-box">${escapeHtml(inviteText)}</pre>
@@ -379,7 +408,7 @@ function renderAdminDashboard(
           <code>${escapeHtml(newestUrl)}</code>
         </div>
         <div class="card-actions">
-          <a class="button sm primary" href="${escapeHtml(waUrl)}" target="_blank" rel="noreferrer noopener">Enviar no WhatsApp</a>
+          <a class="button sm primary" href="${escapeHtml(waUrl)}" target="_blank" rel="noreferrer noopener">${waBtnLabel}</a>
           <a class="button sm" href="/pedido/${escapeHtml(newestLink.token)}" target="_blank" rel="noreferrer">Testar link</a>
         </div>
       </div>`;
@@ -393,7 +422,7 @@ function renderAdminDashboard(
           .map((link) => {
             const fullUrl = `${publicOrigin}/pedido/${link.token}`;
             const inviteText = buildInviteMessage(link.label, fullUrl, link.ttlMinutes, link.inviteTemplate, settingsObj);
-            const waUrl = buildWhatsAppUrl(inviteText);
+            const waUrl = buildWhatsAppUrl(inviteText, link.phone);
             const labelBadge = link.label
               ? `<span class="badge badge-neutral">${escapeHtml(link.label)}</span>`
               : "";
@@ -447,8 +476,10 @@ function renderAdminDashboard(
             : "Nenhuma encomenda recebida ainda. Assim que um cliente confirmar, ela aparece aqui."
         }</div>`
       : filteredOrders
-          .map(
-            (order) => `
+          .map((order) => {
+            const orderMsg = buildOrderWhatsAppMessage(order);
+            const orderWaUrl = buildWhatsAppUrl(orderMsg);
+            return `
         <article class="item-card">
           <div class="item-card-head">
             <div class="section-heading">
@@ -477,6 +508,10 @@ function renderAdminDashboard(
                 : ""
             }
           </dl>
+          <details class="inline-editor">
+            <summary>Ver / copiar mensagem do pedido</summary>
+            <pre class="invite-box">${escapeHtml(orderMsg)}</pre>
+          </details>
           <div class="order-controls">
             <form class="status-form" method="POST" action="${escapeHtml(basePath)}/status-pedido">
               <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
@@ -488,14 +523,17 @@ function renderAdminDashboard(
               </select>
               <button class="button sm" type="submit">Atualizar status</button>
             </form>
-            <form method="POST" action="${escapeHtml(basePath)}/apagar-pedido">
-              <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
-              <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
-              <button class="button sm danger" type="submit">Apagar</button>
-            </form>
+            <div class="card-actions-inline">
+              <a class="button sm primary" href="${escapeHtml(orderWaUrl)}" target="_blank" rel="noreferrer noopener">Enviar no WhatsApp</a>
+              <form method="POST" action="${escapeHtml(basePath)}/apagar-pedido">
+                <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+                <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
+                <button class="button sm danger" type="submit">Apagar</button>
+              </form>
+            </div>
           </div>
-        </article>`
-          )
+        </article>`;
+          })
           .join("");
 
   const clearOrdersForm =
@@ -617,10 +655,16 @@ function renderAdminDashboard(
         </div>
 
         <details class="invite-editor">
-          <summary>Personalizar texto deste convite (opcional)</summary>
-          <div class="form-row">
-            <label for="invite_template">Use <code>{nome}</code>, <code>{link}</code> e <code>{tempo}</code></label>
-            <textarea id="invite_template" name="invite_template" rows="4" maxlength="500">${escapeHtml(settingsObj.defaultInviteTemplate)}</textarea>
+          <summary>Opções do convite (número WhatsApp ou texto personalizado)</summary>
+          <div class="order-form compact-form">
+            <div class="form-row">
+              <label for="client_phone">WhatsApp do cliente (opcional — deixe em branco para escolher o contato)</label>
+              <input id="client_phone" name="client_phone" type="text" maxlength="20" placeholder="Ex.: 11999999999">
+            </div>
+            <div class="form-row">
+              <label for="invite_template">Texto do convite — use <code>{nome}</code>, <code>{link}</code> e <code>{tempo}</code></label>
+              <textarea id="invite_template" name="invite_template" rows="4" maxlength="500">${escapeHtml(settingsObj.defaultInviteTemplate)}</textarea>
+            </div>
           </div>
         </details>
       </form>
@@ -697,7 +741,7 @@ function renderAdminDashboard(
         <hr class="panel-divider">
 
         <div class="panel-head">
-          <h2>Taxa de entrega e convite padrão</h2>
+          <h2>Entrega, WhatsApp e convite padrão</h2>
         </div>
         <form class="order-form compact-form" method="POST" action="${escapeHtml(basePath)}/salvar-config">
           <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
@@ -710,6 +754,10 @@ function renderAdminDashboard(
               <label for="cfg_fee">Valor (R$, 0 = grátis)</label>
               <input id="cfg_fee" name="delivery_fee" type="text" maxlength="15" value="${escapeHtml(formatDecimalInput(settingsObj.deliveryFee))}" required>
             </div>
+          </div>
+          <div class="form-row">
+            <label for="cfg_wa">WhatsApp padrão para receber pedidos (opcional — vazio = escolher contato)</label>
+            <input id="cfg_wa" name="whatsapp_number" type="text" maxlength="20" value="${escapeHtml(settingsObj.whatsappNumber || "")}" placeholder="Deixe vazio para escolher o contato no WhatsApp">
           </div>
           <div class="form-row">
             <label for="cfg_invite">Texto padrão do convite (<code>{nome}</code>, <code>{link}</code>, <code>{tempo}</code>)</label>
@@ -836,7 +884,14 @@ function renderOrderPage(token, session, catalog, settings, errorMsg = "", previ
   );
 }
 
-function renderOrderConfirmedPage(order) {
+function renderOrderConfirmedPage(order, settingsObj = null) {
+  const orderMsg = buildOrderWhatsAppMessage(order);
+  const targetPhone = settingsObj ? settingsObj.whatsappNumber : "";
+  const waUrl = buildWhatsAppUrl(orderMsg, targetPhone);
+  const waLabel = sanitizePhoneDigits(targetPhone)
+    ? "Enviar pedido no WhatsApp"
+    : "Enviar pedido no WhatsApp (escolher contato)";
+
   return renderLayout(
     "Encomenda Confirmada",
     `<section class="panel panel-narrow status-card">
@@ -879,6 +934,10 @@ function renderOrderConfirmedPage(order) {
               : ""
           }
         </dl>
+
+        <div class="receipt-actions">
+          <a class="button primary full" href="${escapeHtml(waUrl)}" target="_blank" rel="noreferrer noopener">${waLabel}</a>
+        </div>
       </div>
     </section>`,
     { centered: true }
@@ -1066,7 +1125,7 @@ export function createAppServer(options = {}) {
     }
   }
 
-  function createEphemeralLink(ttlMinutesInput, labelInput = "", inviteTemplateInput = "") {
+  function createEphemeralLink(ttlMinutesInput, labelInput = "", inviteTemplateInput = "", phoneInput = "") {
     purgeAllExpired();
     if (activeLinks.size >= MAX_ACTIVE_LINKS) return null;
 
@@ -1077,6 +1136,7 @@ export function createAppServer(options = {}) {
     const ttlMs = overrideTtlMs ?? ttlMinutes * 60 * 1000;
     const label = String(labelInput || "").trim().slice(0, 60);
     const inviteTemplate = String(inviteTemplateInput || "").trim().slice(0, 500);
+    const phone = sanitizePhoneDigits(phoneInput);
 
     const token = crypto.randomBytes(24).toString("base64url");
     const csrf = crypto.randomBytes(16).toString("base64url");
@@ -1086,7 +1146,7 @@ export function createAppServer(options = {}) {
     const timer = setTimeout(() => activeLinks.delete(token), ttlMs);
     if (typeof timer.unref === "function") timer.unref();
 
-    const record = { token, csrf, ttlMinutes, label, inviteTemplate, views: 0, createdAt, expiresAt, timer };
+    const record = { token, csrf, ttlMinutes, label, phone, inviteTemplate, views: 0, createdAt, expiresAt, timer };
     activeLinks.set(token, record);
     return record;
   }
@@ -1280,7 +1340,7 @@ export function createAppServer(options = {}) {
         deleteLink(token);
 
         const order = saveOrderInRam(selectedItem, chosenVariant, quantity, deliveryAddress, notes, linkLabel);
-        sendHtml(res, 200, renderOrderConfirmedPage(order), "GET", respHeaders);
+        sendHtml(res, 200, renderOrderConfirmedPage(order, appSettings), "GET", respHeaders);
         return;
       }
     }
@@ -1420,7 +1480,8 @@ export function createAppServer(options = {}) {
           const ttlMin = Number.isInteger(customMin) && customMin >= 1 && customMin <= 180 ? customMin : presetMin;
           const label = params.get("link_label") || "";
           const inviteTemplate = params.get("invite_template") || "";
-          const created = createEphemeralLink(ttlMin, label, inviteTemplate);
+          const clientPhone = params.get("client_phone") || "";
+          const created = createEphemeralLink(ttlMin, label, inviteTemplate, clientPhone);
           if (created) {
             adminSession.lastCreatedToken = created.token;
           }
@@ -1543,6 +1604,7 @@ export function createAppServer(options = {}) {
         if (action === "salvar-config") {
           const feeLabel = (params.get("delivery_fee_label") || "").trim().slice(0, 40) || "Taxa de entrega";
           const deliveryFee = parseMoneyInput(params.get("delivery_fee"));
+          const whatsappNumber = sanitizePhoneDigits(params.get("whatsapp_number") || "");
           const defaultInviteTemplate = (params.get("default_invite_template") || "").trim().slice(0, 500);
 
           if (Number.isNaN(deliveryFee) || defaultInviteTemplate.length < 5) {
@@ -1552,10 +1614,11 @@ export function createAppServer(options = {}) {
               ...appSettings,
               deliveryFee,
               deliveryFeeLabel: feeLabel,
+              whatsappNumber,
               defaultInviteTemplate,
             };
             persistSettings();
-            adminSession.flash = { type: "ok", message: "Configurações de entrega e convite padrão salvas." };
+            adminSession.flash = { type: "ok", message: "Configurações de entrega, WhatsApp e convite padrão salvas." };
           }
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
           res.end();
