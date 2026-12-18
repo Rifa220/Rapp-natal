@@ -28,6 +28,7 @@ const PORT = Number(process.env.PORT || 8080);
 const ENV_PUBLIC_URL = (process.env.PUBLIC_URL || "").trim().replace(/\/+$/, "");
 const DEFAULT_TTL_MINUTES = 2;
 const ALLOWED_TTL_MINUTES = new Set([1, 2, 5, 10, 15, 30]);
+const ORDER_STATUSES = ["Novo", "Em preparo", "Saiu para entrega", "Concluído"];
 const ORDER_TTL_MS = Number(process.env.ORDER_TTL_MS || 24 * 60 * 60 * 1000);
 const MAX_ACTIVE_LINKS = 500;
 const MAX_STORED_ORDERS = 500;
@@ -314,6 +315,17 @@ function buildInviteMessage(clientName, fullUrl, ttlMinutes, customTemplate = ""
   ].join("\n");
 }
 
+function statusBadgeClass(status) {
+  if (status === "Em preparo") return "badge-amber";
+  if (status === "Saiu para entrega") return "badge-blue";
+  if (status === "Concluído") return "badge-neutral";
+  return "";
+}
+
+function buildWhatsAppUrl(text) {
+  return `https://wa.me/?text=${encodeURIComponent(text)}`;
+}
+
 function renderAdminDashboard(
   adminToken,
   adminSession,
@@ -323,9 +335,14 @@ function renderAdminDashboard(
   settingsObj,
   publicOrigin,
   lastCreatedToken = "",
-  flash = null
+  flash = null,
+  statusFilter = ""
 ) {
   const basePath = `/admin/${adminToken}`;
+  const totalRevenue = ordersList.reduce((acc, o) => acc + Number(o.total || 0), 0);
+  const filteredOrders = statusFilter
+    ? ordersList.filter((o) => o.status === statusFilter)
+    : ordersList;
 
   const headerRight = `
     <span class="badge"><span class="status-dot" aria-hidden="true"></span>Sessão ativa</span>
@@ -354,11 +371,16 @@ function renderAdminDashboard(
           newestLink.inviteTemplate,
           settingsObj
         );
+        const waUrl = buildWhatsAppUrl(inviteText);
         return `<div class="alert alert-success">
         <strong>Convite pronto para copiar e enviar (expira em ${formatRemaining(newestLink.expiresAt - Date.now())}):</strong>
         <pre class="invite-box">${escapeHtml(inviteText)}</pre>
         <div class="copy-line">
           <code>${escapeHtml(newestUrl)}</code>
+        </div>
+        <div class="card-actions">
+          <a class="button sm primary" href="${escapeHtml(waUrl)}" target="_blank" rel="noreferrer noopener">Enviar no WhatsApp</a>
+          <a class="button sm" href="/pedido/${escapeHtml(newestLink.token)}" target="_blank" rel="noreferrer">Testar link</a>
         </div>
       </div>`;
       })()
@@ -371,15 +393,21 @@ function renderAdminDashboard(
           .map((link) => {
             const fullUrl = `${publicOrigin}/pedido/${link.token}`;
             const inviteText = buildInviteMessage(link.label, fullUrl, link.ttlMinutes, link.inviteTemplate, settingsObj);
+            const waUrl = buildWhatsAppUrl(inviteText);
             const labelBadge = link.label
               ? `<span class="badge badge-neutral">${escapeHtml(link.label)}</span>`
               : "";
+            const viewBadge =
+              link.views > 0
+                ? `<span class="badge badge-amber">Aberto (${escapeHtml(link.views)}x)</span>`
+                : `<span class="badge badge-neutral">Aguardando acesso</span>`;
             return `
             <article class="item-card">
               <div class="item-card-head">
                 <div class="section-heading">
                   <span class="badge"><span class="status-dot" aria-hidden="true"></span>${formatRemaining(link.expiresAt - Date.now())}</span>
                   ${labelBadge}
+                  ${viewBadge}
                 </div>
                 <span class="muted-small">${escapeHtml(formatDurationLabel(link.ttlMinutes))}</span>
               </div>
@@ -389,6 +417,7 @@ function renderAdminDashboard(
                 <code>${escapeHtml(fullUrl)}</code>
               </div>
               <div class="card-actions">
+                <a class="button sm primary" href="${escapeHtml(waUrl)}" target="_blank" rel="noreferrer noopener">WhatsApp</a>
                 <a class="button sm" href="/pedido/${escapeHtml(link.token)}" target="_blank" rel="noreferrer">Abrir</a>
                 <form method="POST" action="${escapeHtml(basePath)}/revogar-link">
                   <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
@@ -400,16 +429,31 @@ function renderAdminDashboard(
           })
           .join("");
 
+  const statusFilterHtml = `
+    <div class="filter-bar" role="navigation" aria-label="Filtrar encomendas por status">
+      <a class="filter-pill${!statusFilter ? " active" : ""}" href="${escapeHtml(basePath)}">Todos (${ordersList.length})</a>
+      ${ORDER_STATUSES.map((st) => {
+        const count = ordersList.filter((o) => o.status === st).length;
+        const activeClass = statusFilter === st ? " active" : "";
+        return `<a class="filter-pill${activeClass}" href="${escapeHtml(basePath)}?status=${encodeURIComponent(st)}">${escapeHtml(st)} (${count})</a>`;
+      }).join("")}
+    </div>`;
+
   const ordersHtml =
-    ordersList.length === 0
-      ? `<div class="empty-state">Nenhuma encomenda recebida ainda. Assim que um cliente confirmar, ela aparece aqui.</div>`
-      : ordersList
+    filteredOrders.length === 0
+      ? `<div class="empty-state">${
+          statusFilter
+            ? `Nenhuma encomenda com status "${escapeHtml(statusFilter)}".`
+            : "Nenhuma encomenda recebida ainda. Assim que um cliente confirmar, ela aparece aqui."
+        }</div>`
+      : filteredOrders
           .map(
             (order) => `
         <article class="item-card">
           <div class="item-card-head">
             <div class="section-heading">
               <code>${escapeHtml(order.code)}</code>
+              <span class="badge ${statusBadgeClass(order.status)}">${escapeHtml(order.status)}</span>
               ${order.linkLabel ? `<span class="badge badge-neutral">${escapeHtml(order.linkLabel)}</span>` : ""}
             </div>
             <span class="muted-small">${escapeHtml(order.createdUtc)}</span>
@@ -421,7 +465,7 @@ function renderAdminDashboard(
             </div>
             <div>
               <dt>Total</dt>
-              <dd>${escapeHtml(order.totalFormatted)}${order.deliveryFee > 0 ? ` (inclui entrega ${escapeHtml(order.deliveryFeeFormatted)})` : ""}</dd>
+              <dd class="price">${escapeHtml(order.totalFormatted)}${order.deliveryFee > 0 ? ` (entrega ${escapeHtml(order.deliveryFeeFormatted)})` : ""}</dd>
             </div>
             <div>
               <dt>Entrega</dt>
@@ -433,11 +477,21 @@ function renderAdminDashboard(
                 : ""
             }
           </dl>
-          <div class="card-actions">
+          <div class="order-controls">
+            <form class="status-form" method="POST" action="${escapeHtml(basePath)}/status-pedido">
+              <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+              <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
+              <select name="status" aria-label="Status da encomenda">
+                ${ORDER_STATUSES.map(
+                  (st) => `<option value="${escapeHtml(st)}" ${st === order.status ? "selected" : ""}>${escapeHtml(st)}</option>`
+                ).join("")}
+              </select>
+              <button class="button sm" type="submit">Atualizar status</button>
+            </form>
             <form method="POST" action="${escapeHtml(basePath)}/apagar-pedido">
               <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
               <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
-              <button class="button sm danger" type="submit">Apagar encomenda</button>
+              <button class="button sm danger" type="submit">Apagar</button>
             </form>
           </div>
         </article>`
@@ -510,7 +564,7 @@ function renderAdminDashboard(
   return renderLayout(
     "App Natal · Painel",
     `${flashBanner}
-    <section class="stats-grid" aria-label="Resumo">
+    <section class="stats-grid stats-grid-4" aria-label="Resumo">
       <div class="stat-card">
         <span class="stat-label">Links ativos</span>
         <span class="stat-value accent">${activeLinksList.length}</span>
@@ -518,6 +572,10 @@ function renderAdminDashboard(
       <div class="stat-card">
         <span class="stat-label">Encomendas em RAM</span>
         <span class="stat-value">${ordersList.length}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Faturamento em RAM</span>
+        <span class="stat-value accent">${escapeHtml(formatBrl(totalRevenue))}</span>
       </div>
       <div class="stat-card">
         <span class="stat-label">Produtos · Entrega</span>
@@ -535,9 +593,9 @@ function renderAdminDashboard(
 
       <form class="generator-form-wrap" method="POST" action="${escapeHtml(basePath)}/gerar-link">
         <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
-        <div class="generator-form">
+        <div class="generator-form generator-form-custom">
           <div class="form-row">
-            <label for="ttl_minutes">Tempo limite</label>
+            <label for="ttl_minutes">Tempo rápido</label>
             <select id="ttl_minutes" name="ttl_minutes">
               <option value="1">1 minuto</option>
               <option value="2" selected>2 minutos</option>
@@ -546,6 +604,10 @@ function renderAdminDashboard(
               <option value="15">15 minutos</option>
               <option value="30">30 minutos</option>
             </select>
+          </div>
+          <div class="form-row">
+            <label for="custom_minutes">Ou min. (1–180)</label>
+            <input id="custom_minutes" name="custom_minutes" type="number" min="1" max="180" placeholder="Opcional">
           </div>
           <div class="form-row">
             <label for="link_label">Nome do cliente (para o convite)</label>
@@ -581,10 +643,11 @@ function renderAdminDashboard(
         <div class="panel-head">
           <div class="section-heading">
             <h2>Encomendas recebidas</h2>
-            <span class="count-pill">${ordersList.length}</span>
+            <span class="count-pill">${filteredOrders.length}</span>
           </div>
           ${clearOrdersForm}
         </div>
+        ${statusFilterHtml}
         <div class="stack-list">
           ${ordersHtml}
         </div>
@@ -1007,7 +1070,10 @@ export function createAppServer(options = {}) {
     purgeAllExpired();
     if (activeLinks.size >= MAX_ACTIVE_LINKS) return null;
 
-    const ttlMinutes = ALLOWED_TTL_MINUTES.has(ttlMinutesInput) ? ttlMinutesInput : DEFAULT_TTL_MINUTES;
+    const parsedMin = Number.isInteger(ttlMinutesInput) && ttlMinutesInput >= 1 && ttlMinutesInput <= 180
+      ? ttlMinutesInput
+      : DEFAULT_TTL_MINUTES;
+    const ttlMinutes = parsedMin;
     const ttlMs = overrideTtlMs ?? ttlMinutes * 60 * 1000;
     const label = String(labelInput || "").trim().slice(0, 60);
     const inviteTemplate = String(inviteTemplateInput || "").trim().slice(0, 500);
@@ -1020,7 +1086,7 @@ export function createAppServer(options = {}) {
     const timer = setTimeout(() => activeLinks.delete(token), ttlMs);
     if (typeof timer.unref === "function") timer.unref();
 
-    const record = { token, csrf, ttlMinutes, label, inviteTemplate, createdAt, expiresAt, timer };
+    const record = { token, csrf, ttlMinutes, label, inviteTemplate, views: 0, createdAt, expiresAt, timer };
     activeLinks.set(token, record);
     return record;
   }
@@ -1057,6 +1123,7 @@ export function createAppServer(options = {}) {
 
     const order = {
       code,
+      status: ORDER_STATUSES[0],
       linkLabel,
       itemId: item.id,
       itemName: item.name,
@@ -1124,6 +1191,9 @@ export function createAppServer(options = {}) {
       }
 
       if (method === "GET" || method === "HEAD") {
+        if (method === "GET") {
+          session.views = (session.views || 0) + 1;
+        }
         sendHtml(res, 200, renderOrderPage(token, session, catalogItems, appSettings), method, respHeaders);
         return;
       }
@@ -1283,7 +1353,7 @@ export function createAppServer(options = {}) {
 
     // Painel autenticado do Admin (sem limite de tempo): /admin/<token>[/<acao>]
     const adminMatch =
-      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(gerar-link|revogar-link|apagar-pedido|limpar-pedidos|adicionar-produto|editar-produto|remover-produto|salvar-config|sair))?$/.exec(
+      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(gerar-link|revogar-link|status-pedido|apagar-pedido|limpar-pedidos|adicionar-produto|editar-produto|remover-produto|salvar-config|sair))?$/.exec(
         pathname
       );
     if (adminMatch) {
@@ -1304,6 +1374,10 @@ export function createAppServer(options = {}) {
         const flash = adminSession.flash;
         adminSession.lastCreatedToken = "";
         adminSession.flash = null;
+        const queryIdx = (req.url || "").indexOf("?");
+        const queryParams = queryIdx >= 0 ? new URLSearchParams((req.url || "").slice(queryIdx + 1)) : null;
+        const rawStatusFilter = queryParams ? (queryParams.get("status") || "").trim() : "";
+        const statusFilter = ORDER_STATUSES.includes(rawStatusFilter) ? rawStatusFilter : "";
         sendHtml(
           res,
           200,
@@ -1316,7 +1390,8 @@ export function createAppServer(options = {}) {
             appSettings,
             publicOrigin,
             lastToken,
-            flash
+            flash,
+            statusFilter
           ),
           method,
           respHeaders
@@ -1339,12 +1414,28 @@ export function createAppServer(options = {}) {
         }
 
         if (action === "gerar-link") {
-          const ttlMin = Number.parseInt(params.get("ttl_minutes") || String(DEFAULT_TTL_MINUTES), 10);
+          const customMinRaw = (params.get("custom_minutes") || "").trim();
+          const presetMin = Number.parseInt(params.get("ttl_minutes") || String(DEFAULT_TTL_MINUTES), 10);
+          const customMin = customMinRaw ? Number.parseInt(customMinRaw, 10) : Number.NaN;
+          const ttlMin = Number.isInteger(customMin) && customMin >= 1 && customMin <= 180 ? customMin : presetMin;
           const label = params.get("link_label") || "";
           const inviteTemplate = params.get("invite_template") || "";
           const created = createEphemeralLink(ttlMin, label, inviteTemplate);
           if (created) {
             adminSession.lastCreatedToken = created.token;
+          }
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
+          res.end();
+          return;
+        }
+
+        if (action === "status-pedido") {
+          const code = (params.get("order_code") || "").trim();
+          const nextStatus = (params.get("status") || "").trim();
+          const order = storedOrders.get(code);
+          if (order && ORDER_STATUSES.includes(nextStatus)) {
+            order.status = nextStatus;
+            adminSession.flash = { type: "ok", message: `Encomenda ${code} atualizada para "${nextStatus}".` };
           }
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}` });
           res.end();

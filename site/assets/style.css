@@ -180,6 +180,18 @@ h2 {
   border-color: var(--border-strong);
 }
 
+.badge-amber {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.35);
+}
+
+.badge-blue {
+  color: #60a5fa;
+  background: rgba(96, 165, 250, 0.12);
+  border-color: rgba(96, 165, 250, 0.35);
+}
+
 .status-dot {
   width: 7px;
   height: 7px;
@@ -255,6 +267,10 @@ h2 {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0.9rem;
   margin-bottom: 1.25rem;
+}
+
+.stats-grid.stats-grid-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .stat-card {
@@ -428,6 +444,67 @@ h2 {
   grid-template-columns: 185px minmax(0, 1fr) auto;
   gap: 0.9rem;
   align-items: end;
+}
+
+.generator-form.generator-form-custom {
+  grid-template-columns: 155px 145px minmax(0, 1fr) auto;
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-bottom: 1rem;
+}
+
+.filter-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.3rem 0.7rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.filter-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.filter-pill.active {
+  color: var(--accent);
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+}
+
+.order-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  margin-top: 0.85rem;
+}
+
+.status-form {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.status-form select {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 0.42rem 0.65rem;
+  font: inherit;
+  font-size: 0.82rem;
 }
 
 .invite-editor {
@@ -877,11 +954,16 @@ h2 {
 
 /* Responsive */
 @media (max-width: 900px) {
+  .stats-grid.stats-grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .admin-columns {
     grid-template-columns: 1fr;
   }
 
-  .generator-form {
+  .generator-form,
+  .generator-form.generator-form-custom {
     grid-template-columns: 1fr;
     align-items: stretch;
   }
