@@ -31,8 +31,11 @@ const DEFAULT_TTL_MINUTES = 2;
 const ALLOWED_TTL_MINUTES = new Set([1, 2, 5, 10, 15, 30]);
 const ORDER_STATUSES = ["Novo", "Em preparo", "Saiu para entrega", "Concluído"];
 const ORDER_TTL_MS = Number(process.env.ORDER_TTL_MS || 24 * 60 * 60 * 1000);
+const CHAT_DEFAULT_TTL_MINUTES = 60;
 const MAX_ACTIVE_LINKS = 500;
 const MAX_STORED_ORDERS = 500;
+const MAX_ACTIVE_CHATS = 200;
+const MAX_CHAT_MESSAGES = 120;
 const MAX_BODY_BYTES = 32768;
 
 const PRIVACY_HEADERS = {
@@ -465,6 +468,7 @@ function renderAdminShell(adminToken, adminSession, activeTab, counts, contentHt
   const navItems = [
     { id: "links", label: "Links", href: basePath, count: counts.links },
     { id: "encomendas", label: "Encomendas", href: `${basePath}/encomendas`, count: counts.orders },
+    { id: "chat", label: "Chat", href: `${basePath}/chat`, count: counts.unreadChats > 0 ? `${counts.unreadChats} nova` : counts.chats, highlight: counts.unreadChats > 0 },
     { id: "produtos", label: "Produtos", href: `${basePath}/produtos`, count: counts.products },
     { id: "cupons", label: "Cupons", href: `${basePath}/cupons`, count: counts.coupons },
     { id: "config", label: "Configurações", href: `${basePath}/config`, count: null },
@@ -475,7 +479,8 @@ function renderAdminShell(adminToken, adminSession, activeTab, counts, contentHt
       ${navItems
         .map((tab) => {
           const isActive = tab.id === activeTab;
-          const badge = tab.count !== null ? `<span class="tab-count">${escapeHtml(tab.count)}</span>` : "";
+          const badgeClass = tab.highlight ? "tab-count tab-count-alert" : "tab-count";
+          const badge = tab.count !== null ? `<span class="${badgeClass}">${escapeHtml(tab.count)}</span>` : "";
           return `<a class="admin-tab${isActive ? " active" : ""}" href="${escapeHtml(tab.href)}"${isActive ? ' aria-current="page"' : ""}>${escapeHtml(tab.label)}${badge}</a>`;
         })
         .join("")}
@@ -489,6 +494,7 @@ function renderAdminShell(adminToken, adminSession, activeTab, counts, contentHt
   const pageTitleMap = {
     links: "App Natal · Links",
     encomendas: "App Natal · Encomendas",
+    chat: "App Natal · Chat",
     produtos: "App Natal · Produtos",
     cupons: "App Natal · Cupons",
     config: "App Natal · Configurações",
@@ -501,13 +507,241 @@ function renderAdminShell(adminToken, adminSession, activeTab, counts, contentHt
   );
 }
 
+function getAvatarInitial(name) {
+  const clean = String(name || "").trim();
+  return clean ? clean[0].toUpperCase() : "C";
+}
+
+function renderChatMessagesHtml(messages, viewerRole) {
+  if (!messages || messages.length === 0) {
+    return `<div class="chat-empty">Nenhuma mensagem ainda. Envie a primeira mensagem abaixo.</div>`;
+  }
+  return messages
+    .map((msg) => {
+      if (msg.sender === "system") {
+        return `<div class="chat-system"><span>${escapeHtml(msg.text)}</span></div>`;
+      }
+      const isMine = msg.sender === viewerRole;
+      const sideClass = isMine ? "chat-row mine" : "chat-row theirs";
+      const authorLabel = msg.sender === "admin" ? "Atendimento" : msg.author || "Cliente";
+      const ticks = isMine ? `<span class="chat-ticks" aria-hidden="true">✓✓</span>` : "";
+      return `
+      <div class="${sideClass}">
+        <div class="chat-bubble">
+          ${!isMine ? `<span class="chat-author">${escapeHtml(authorLabel)}</span>` : ""}
+          <p class="chat-text">${escapeHtml(msg.text)}</p>
+          <span class="chat-meta">${escapeHtml(msg.timeUtc)}${ticks}</span>
+        </div>
+      </div>`;
+    })
+    .join("");
+}
+
+function renderAdminChatPage(
+  adminToken,
+  adminSession,
+  counts,
+  chatsList,
+  selectedChat,
+  publicOrigin,
+  flash = null
+) {
+  const basePath = `/admin/${adminToken}`;
+  const chatBase = `${basePath}/chat`;
+
+  const sidebarHtml =
+    chatsList.length === 0
+      ? `<div class="empty-state">Nenhuma conversa ativa. Crie uma conversa acima ou receba uma encomenda.</div>`
+      : chatsList
+          .map((room) => {
+            const isSelected = selectedChat && selectedChat.token === room.token;
+            const lastMsg = room.messages[room.messages.length - 1];
+            const preview = lastMsg ? lastMsg.text.slice(0, 48) : "Conversa iniciada";
+            const unreadPill =
+              room.unreadByAdmin > 0
+                ? `<span class="chat-unread">${escapeHtml(room.unreadByAdmin)}</span>`
+                : "";
+            const title = room.clientName || (room.orderCode ? `Pedido ${room.orderCode}` : "Cliente");
+            return `
+            <a class="chat-thread${isSelected ? " active" : ""}" href="${escapeHtml(chatBase)}/${escapeHtml(room.token)}">
+              <span class="chat-avatar" aria-hidden="true">${escapeHtml(getAvatarInitial(title))}</span>
+              <span class="chat-thread-body">
+                <span class="chat-thread-top">
+                  <strong>${escapeHtml(title)}</strong>
+                  <span class="muted-small">${escapeHtml(formatRemaining(room.expiresAt - Date.now()))}</span>
+                </span>
+                <span class="chat-thread-bottom">
+                  <span class="chat-preview">${escapeHtml(preview)}</span>
+                  ${unreadPill}
+                </span>
+              </span>
+            </a>`;
+          })
+          .join("");
+
+  let mainChatHtml = `
+    <div class="chat-placeholder">
+      <div class="status-icon neutral" aria-hidden="true">💬</div>
+      <h2>Selecione ou crie uma conversa</h2>
+      <p class="muted-small">Todas as conversas ficam apenas em memória RAM e se apagam ao encerrar ou expirar.</p>
+    </div>`;
+
+  if (selectedChat) {
+    const roomTitle = selectedChat.clientName || (selectedChat.orderCode ? `Pedido ${selectedChat.orderCode}` : "Cliente");
+    const roomUrl = `${publicOrigin}/chat/${selectedChat.token}`;
+    const waShareUrl = buildWhatsAppUrl(
+      `Olá${selectedChat.clientName ? `, ${selectedChat.clientName}` : ""}! Acesse nosso chat direto aqui:\n${roomUrl}`
+    );
+
+    mainChatHtml = `
+      <div class="chat-window">
+        <div class="chat-window-head">
+          <div class="chat-peer">
+            <span class="chat-avatar" aria-hidden="true">${escapeHtml(getAvatarInitial(roomTitle))}</span>
+            <div>
+              <strong>${escapeHtml(roomTitle)}</strong>
+              <div class="chat-peer-sub">
+                ${selectedChat.orderCode ? `<code>${escapeHtml(selectedChat.orderCode)}</code> · ` : ""}
+                <span class="muted-small">Expira em ${formatRemaining(selectedChat.expiresAt - Date.now())}</span>
+              </div>
+            </div>
+          </div>
+          <div class="card-actions-inline">
+            <a class="button sm" href="${escapeHtml(chatBase)}/${escapeHtml(selectedChat.token)}">Atualizar</a>
+            <a class="button sm" href="${escapeHtml(waShareUrl)}" target="_blank" rel="noreferrer noopener">Enviar link</a>
+            <form method="POST" action="${escapeHtml(basePath)}/encerrar-chat">
+              <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+              <input type="hidden" name="chat_token" value="${escapeHtml(selectedChat.token)}">
+              <button class="button sm danger" type="submit">Encerrar</button>
+            </form>
+          </div>
+        </div>
+
+        <details class="chat-link-drawer">
+          <summary>Link direto desta conversa (clique para copiar)</summary>
+          <div class="copy-line">
+            <code>${escapeHtml(roomUrl)}</code>
+          </div>
+        </details>
+
+        <div class="chat-messages">
+          ${renderChatMessagesHtml(selectedChat.messages, "admin")}
+        </div>
+
+        <form class="chat-composer" method="POST" action="${escapeHtml(basePath)}/chat-enviar">
+          <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+          <input type="hidden" name="chat_token" value="${escapeHtml(selectedChat.token)}">
+          <input name="message" type="text" maxlength="500" autocomplete="off" placeholder="Digite uma mensagem..." required>
+          <button class="button primary" type="submit">Enviar</button>
+        </form>
+      </div>`;
+  }
+
+  const body = `
+    <div class="chat-shell">
+      <aside class="chat-sidebar">
+        <div class="chat-sidebar-head">
+          <div class="section-heading">
+            <h2>Conversas</h2>
+            <span class="count-pill">${chatsList.length}</span>
+          </div>
+        </div>
+
+        <details class="chat-new-drawer">
+          <summary>+ Nova conversa</summary>
+          <form class="order-form compact-form" method="POST" action="${escapeHtml(basePath)}/criar-chat">
+            <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+            <div class="form-row">
+              <label for="chat_client">Nome do cliente</label>
+              <input id="chat_client" name="client_name" type="text" maxlength="60" placeholder="Ex.: Lucas" required>
+            </div>
+            <div class="form-row">
+              <label for="chat_ttl">Duração da sala</label>
+              <select id="chat_ttl" name="ttl_minutes">
+                <option value="15">15 minutos</option>
+                <option value="30">30 minutos</option>
+                <option value="60" selected>1 hora</option>
+                <option value="360">6 horas</option>
+                <option value="1440">24 horas</option>
+              </select>
+            </div>
+            <button class="button sm primary full" type="submit">Criar sala de chat</button>
+          </form>
+        </details>
+
+        <div class="chat-thread-list">
+          ${sidebarHtml}
+        </div>
+      </aside>
+
+      <section class="chat-main">
+        ${mainChatHtml}
+      </section>
+    </div>`;
+
+  return renderAdminShell(adminToken, adminSession, "chat", counts, body, flash);
+}
+
+function renderCustomerChatPage(room, errorMsg = "") {
+  const roomPath = `/chat/${room.token}`;
+  const errorBanner = errorMsg
+    ? `<div class="alert alert-error" role="alert">${escapeHtml(errorMsg)}</div>`
+    : "";
+
+  return renderLayout(
+    "Chat · App Natal",
+    `<section class="panel chat-customer-panel">
+      <div class="chat-window">
+        <div class="chat-window-head">
+          <div class="chat-peer">
+            <img class="brand-logo" src="/assets/logo.svg" alt="" width="34" height="34">
+            <div>
+              <strong>Atendimento · App Natal</strong>
+              <div class="chat-peer-sub">
+                ${room.orderCode ? `<code>${escapeHtml(room.orderCode)}</code> · ` : ""}
+                <span class="badge"><span class="status-dot" aria-hidden="true"></span>${formatRemaining(room.expiresAt - Date.now())}</span>
+              </div>
+            </div>
+          </div>
+          <a class="button sm" href="${escapeHtml(roomPath)}">Atualizar</a>
+        </div>
+
+        ${errorBanner}
+
+        <div class="chat-messages">
+          ${renderChatMessagesHtml(room.messages, "client")}
+        </div>
+
+        <form class="chat-composer" method="POST" action="${escapeHtml(roomPath)}">
+          <input type="hidden" name="csrf" value="${escapeHtml(room.clientCsrf)}">
+          <input name="message" type="text" maxlength="500" autocomplete="off" placeholder="Escreva sua mensagem..." required>
+          <button class="button primary" type="submit">Enviar</button>
+        </form>
+      </div>
+    </section>`
+  );
+}
+
+function renderChatExpiredPage() {
+  return renderLayout(
+    "Conversa Encerrada",
+    `<section class="panel panel-narrow status-card">
+      <div class="status-icon expired" aria-hidden="true">×</div>
+      <h1>Conversa encerrada</h1>
+      <p>
+        Esta sala de chat expirou ou foi encerrada e todas as mensagens foram apagadas da memória.
+      </p>
+    </section>`,
+    { centered: true }
+  );
+}
+
 function renderAdminLinksPage(
   adminToken,
   adminSession,
+  counts,
   activeLinksList,
   ordersList,
-  catalogList,
-  couponsList,
   settingsObj,
   publicOrigin,
   lastCreatedToken = "",
@@ -670,7 +904,7 @@ function renderAdminLinksPage(
     adminToken,
     adminSession,
     "links",
-    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length, coupons: couponsList.length },
+    counts,
     body,
     flash
   );
@@ -679,10 +913,8 @@ function renderAdminLinksPage(
 function renderAdminOrdersPage(
   adminToken,
   adminSession,
-  activeLinksList,
+  counts,
   ordersList,
-  catalogList,
-  couponsList,
   flash = null,
   statusFilter = "",
   searchQuery = ""
@@ -828,7 +1060,8 @@ function renderAdminOrdersPage(
               <button class="button sm" type="submit">Atualizar status</button>
             </form>
             <div class="card-actions-inline">
-              <a class="button sm primary" href="${escapeHtml(orderWaUrl)}" target="_blank" rel="noreferrer noopener">Enviar no WhatsApp</a>
+              ${order.chatToken ? `<a class="button sm primary" href="${escapeHtml(basePath)}/chat/${escapeHtml(order.chatToken)}">Abrir Chat</a>` : ""}
+              <a class="button sm" href="${escapeHtml(orderWaUrl)}" target="_blank" rel="noreferrer noopener">WhatsApp</a>
               <form method="POST" action="${escapeHtml(basePath)}/apagar-pedido">
                 <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
                 <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
@@ -890,7 +1123,7 @@ function renderAdminOrdersPage(
     adminToken,
     adminSession,
     "encomendas",
-    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length, coupons: couponsList.length },
+    counts,
     body,
     flash
   );
@@ -899,10 +1132,8 @@ function renderAdminOrdersPage(
 function renderAdminProductsPage(
   adminToken,
   adminSession,
-  activeLinksList,
-  ordersList,
+  counts,
   catalogList,
-  couponsList,
   flash = null
 ) {
   const basePath = `/admin/${adminToken}`;
@@ -1024,7 +1255,7 @@ function renderAdminProductsPage(
     adminToken,
     adminSession,
     "produtos",
-    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length, coupons: couponsList.length },
+    counts,
     body,
     flash
   );
@@ -1033,9 +1264,7 @@ function renderAdminProductsPage(
 function renderAdminCouponsPage(
   adminToken,
   adminSession,
-  activeLinksList,
-  ordersList,
-  catalogList,
+  counts,
   couponsList,
   flash = null
 ) {
@@ -1119,7 +1348,7 @@ function renderAdminCouponsPage(
     adminToken,
     adminSession,
     "cupons",
-    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length, coupons: couponsList.length },
+    counts,
     body,
     flash
   );
@@ -1128,10 +1357,7 @@ function renderAdminCouponsPage(
 function renderAdminConfigPage(
   adminToken,
   adminSession,
-  activeLinksList,
-  ordersList,
-  catalogList,
-  couponsList,
+  counts,
   settingsObj,
   flash = null
 ) {
@@ -1172,7 +1398,7 @@ function renderAdminConfigPage(
     adminToken,
     adminSession,
     "config",
-    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length, coupons: couponsList.length },
+    counts,
     body,
     flash
   );
@@ -1360,7 +1586,8 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
         </dl>
 
         <div class="receipt-actions">
-          <a class="button primary full" href="${escapeHtml(waUrl)}" target="_blank" rel="noreferrer noopener">${waLabel}</a>
+          ${order.chatToken ? `<a class="button primary full" href="/chat/${escapeHtml(order.chatToken)}">Abrir chat do pedido (no app)</a>` : ""}
+          <a class="button full" href="${escapeHtml(waUrl)}" target="_blank" rel="noreferrer noopener">${waLabel}</a>
         </div>
       </div>
     </section>`,
@@ -1509,6 +1736,7 @@ export function createAppServer(options = {}) {
 
   const activeLinks = new Map();
   const storedOrders = new Map();
+  const activeChats = new Map();
   const adminSessions = new Map();
 
   function loadStoredKeyRecord() {
@@ -1553,6 +1781,102 @@ export function createAppServer(options = {}) {
     }
   }
 
+  function deleteChatRoom(token) {
+    const room = activeChats.get(token);
+    if (room) {
+      clearTimeout(room.timer);
+      activeChats.delete(token);
+    }
+  }
+
+  function createChatRoom({ clientName = "", orderCode = "", ttlMinutes = CHAT_DEFAULT_TTL_MINUTES, systemMessage = "" }) {
+    purgeAllExpired();
+    if (activeChats.size >= MAX_ACTIVE_CHATS) {
+      const oldestKey = activeChats.keys().next().value;
+      if (oldestKey) deleteChatRoom(oldestKey);
+    }
+
+    const parsedMin = Number.isInteger(ttlMinutes) && ttlMinutes >= 1 && ttlMinutes <= 1440 ? ttlMinutes : CHAT_DEFAULT_TTL_MINUTES;
+    const ttlMs = options.overrideChatTtlMs ? Number(options.overrideChatTtlMs) : parsedMin * 60 * 1000;
+    const token = crypto.randomBytes(24).toString("base64url");
+    const clientCsrf = crypto.randomBytes(16).toString("base64url");
+    const now = Date.now();
+    const expiresAt = now + ttlMs;
+
+    const timer = setTimeout(() => activeChats.delete(token), ttlMs);
+    if (typeof timer.unref === "function") timer.unref();
+
+    const messages = [];
+    if (systemMessage) {
+      messages.push({
+        sender: "system",
+        author: "Sistema",
+        text: systemMessage,
+        timeUtc: new Date(now).toISOString().slice(11, 16) + " UTC",
+      });
+    }
+
+    const room = {
+      token,
+      clientCsrf,
+      clientName: String(clientName || "").trim().slice(0, 60),
+      orderCode: String(orderCode || "").trim().slice(0, 24),
+      messages,
+      unreadByAdmin: 0,
+      createdAt: now,
+      updatedAt: now,
+      expiresAt,
+      timer,
+    };
+    activeChats.set(token, room);
+    return room;
+  }
+
+  function getValidChatRoom(token) {
+    const room = activeChats.get(token);
+    if (!room) return null;
+    if (Date.now() >= room.expiresAt) {
+      deleteChatRoom(token);
+      return null;
+    }
+    return room;
+  }
+
+  function appendChatMessage(room, sender, author, text) {
+    const clean = String(text || "").trim().slice(0, 500);
+    if (!clean) return false;
+    const now = Date.now();
+    if (room.messages.length >= MAX_CHAT_MESSAGES) {
+      room.messages.shift();
+    }
+    room.messages.push({
+      sender,
+      author: String(author || "").trim().slice(0, 60),
+      text: clean,
+      timeUtc: new Date(now).toISOString().slice(11, 16) + " UTC",
+    });
+    room.updatedAt = now;
+    if (sender === "client") {
+      room.unreadByAdmin = (room.unreadByAdmin || 0) + 1;
+    }
+    return true;
+  }
+
+  function getAdminCounts() {
+    let unreadChats = 0;
+    for (const room of activeChats.values()) {
+      unreadChats += room.unreadByAdmin || 0;
+    }
+    return {
+      links: activeLinks.size,
+      orders: storedOrders.size,
+      chats: activeChats.size,
+      unreadChats,
+      products: catalogItems.length,
+      coupons: couponsList.length,
+    };
+  }
+
   function purgeAllExpired() {
     const now = Date.now();
     for (const [token, s] of activeLinks.entries()) {
@@ -1560,6 +1884,9 @@ export function createAppServer(options = {}) {
     }
     for (const [code, o] of storedOrders.entries()) {
       if (now >= o.expiresAt) deleteOrder(code);
+    }
+    for (const [token, c] of activeChats.entries()) {
+      if (now >= c.expiresAt) deleteChatRoom(token);
     }
   }
 
@@ -1636,9 +1963,17 @@ export function createAppServer(options = {}) {
 
     const first = orderItems[0] || { id: "", name: "", unitPriceFormatted: "R$ 0,00", variant: "", quantity: 0 };
 
+    const chatRoom = createChatRoom({
+      clientName: linkLabel,
+      orderCode: code,
+      ttlMinutes: 1440,
+      systemMessage: `Encomenda ${code} confirmada — ${formatOrderItemsInline({ items: orderItems })} · Total: ${formatBrl(total)}`,
+    });
+
     const order = {
       code,
       status: ORDER_STATUSES[0],
+      chatToken: chatRoom.token,
       linkLabel,
       items: orderItems,
       itemId: first.id,
@@ -1705,6 +2040,54 @@ export function createAppServer(options = {}) {
     if ((method === "GET" || method === "HEAD") && (pathname.startsWith("/assets/") || pathname === "/robots.txt")) {
       serveStaticAsset(req, res, pathname, respHeaders);
       return;
+    }
+
+    // Sala de Chat do Cliente: /chat/<token>
+    const chatMatch = /^\/chat\/([A-Za-z0-9_-]{20,64})$/.exec(pathname);
+    if (chatMatch) {
+      const chatToken = chatMatch[1];
+      const room = getValidChatRoom(chatToken);
+      if (!room) {
+        sendHtml(res, 410, renderChatExpiredPage(), method, respHeaders);
+        return;
+      }
+
+      if (method === "GET" || method === "HEAD") {
+        sendHtml(res, 200, renderCustomerChatPage(room), method, respHeaders);
+        return;
+      }
+
+      if (method === "POST") {
+        let params;
+        try {
+          params = await readFormBody(req);
+        } catch {
+          sendHtml(res, 413, renderCustomerChatPage(room, "Mensagem muito grande."), "GET", respHeaders);
+          return;
+        }
+
+        const freshRoom = getValidChatRoom(chatToken);
+        if (!freshRoom) {
+          sendHtml(res, 410, renderChatExpiredPage(), "GET", respHeaders);
+          return;
+        }
+
+        if (!safeEqual(freshRoom.clientCsrf, params.get("csrf") || "")) {
+          sendHtml(res, 403, renderCustomerChatPage(freshRoom, "Sessão inválida. Atualize a página."), "GET", respHeaders);
+          return;
+        }
+
+        const msgText = (params.get("message") || "").trim();
+        if (!msgText) {
+          sendHtml(res, 400, renderCustomerChatPage(freshRoom, "Digite uma mensagem antes de enviar."), "GET", respHeaders);
+          return;
+        }
+
+        appendChatMessage(freshRoom, "client", freshRoom.clientName || "Cliente", msgText);
+        res.writeHead(303, { ...respHeaders, Location: `/chat/${chatToken}` });
+        res.end();
+        return;
+      }
     }
 
     // Página de encomenda do cliente (somente com link válido gerado pelo admin)
@@ -1985,14 +2368,15 @@ export function createAppServer(options = {}) {
       }
     }
 
-    // Painel autenticado do Admin (5 páginas separadas, sem limite de tempo)
+    // Painel autenticado do Admin (6 páginas separadas, sem limite de tempo)
     const adminMatch =
-      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|produtos|cupons|config|exportar-pedidos|exportar-catalogo|gerar-link|revogar-link|status-pedido|apagar-pedido|limpar-pedidos|adicionar-produto|editar-produto|remover-produto|importar-catalogo|adicionar-cupom|remover-cupom|salvar-config|sair))?$/.exec(
+      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|exportar-pedidos|exportar-catalogo|gerar-link|revogar-link|status-pedido|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|encerrar-chat|adicionar-produto|editar-produto|remover-produto|importar-catalogo|adicionar-cupom|remover-cupom|salvar-config|sair))?(?:\/([A-Za-z0-9_-]{20,64}))?$/.exec(
         pathname
       );
     if (adminMatch) {
       const adminToken = adminMatch[1];
       const segment = adminMatch[2] || "";
+      const subToken = adminMatch[3] || "";
       const adminSession = adminSessions.get(adminToken);
       if (!adminSession) {
         sendHtml(res, 403, renderAdminLoginPage("Sessão encerrada. Entre novamente com sua chave."), method, respHeaders);
@@ -2025,16 +2409,35 @@ export function createAppServer(options = {}) {
         return;
       }
 
-      const pageSegments = new Set(["", "links", "encomendas", "produtos", "cupons", "config"]);
+      const pageSegments = new Set(["", "links", "encomendas", "chat", "produtos", "cupons", "config"]);
       if (pageSegments.has(segment) && (method === "GET" || method === "HEAD")) {
         purgeAllExpired();
         const linksList = [...activeLinks.values()].reverse();
         const ordersList = [...storedOrders.values()].reverse();
+        const chatsSorted = [...activeChats.values()].sort((a, b) => b.updatedAt - a.updatedAt);
         const publicOrigin = getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride);
         const lastToken = adminSession.lastCreatedToken;
         const flash = adminSession.flash;
         adminSession.lastCreatedToken = "";
         adminSession.flash = null;
+
+        if (segment === "chat") {
+          const selectedChat = (subToken ? getValidChatRoom(subToken) : null) || chatsSorted[0] || null;
+          if (selectedChat) {
+            selectedChat.unreadByAdmin = 0;
+          }
+          const counts = getAdminCounts();
+          sendHtml(
+            res,
+            200,
+            renderAdminChatPage(adminToken, adminSession, counts, chatsSorted, selectedChat, publicOrigin, flash),
+            method,
+            respHeaders
+          );
+          return;
+        }
+
+        const counts = getAdminCounts();
 
         if (segment === "encomendas") {
           const queryIdx = (req.url || "").indexOf("?");
@@ -2045,17 +2448,7 @@ export function createAppServer(options = {}) {
           sendHtml(
             res,
             200,
-            renderAdminOrdersPage(
-              adminToken,
-              adminSession,
-              linksList,
-              ordersList,
-              catalogItems,
-              couponsList,
-              flash,
-              statusFilter,
-              searchQuery
-            ),
+            renderAdminOrdersPage(adminToken, adminSession, counts, ordersList, flash, statusFilter, searchQuery),
             method,
             respHeaders
           );
@@ -2066,7 +2459,7 @@ export function createAppServer(options = {}) {
           sendHtml(
             res,
             200,
-            renderAdminProductsPage(adminToken, adminSession, linksList, ordersList, catalogItems, couponsList, flash),
+            renderAdminProductsPage(adminToken, adminSession, counts, catalogItems, flash),
             method,
             respHeaders
           );
@@ -2077,7 +2470,7 @@ export function createAppServer(options = {}) {
           sendHtml(
             res,
             200,
-            renderAdminCouponsPage(adminToken, adminSession, linksList, ordersList, catalogItems, couponsList, flash),
+            renderAdminCouponsPage(adminToken, adminSession, counts, couponsList, flash),
             method,
             respHeaders
           );
@@ -2088,7 +2481,7 @@ export function createAppServer(options = {}) {
           sendHtml(
             res,
             200,
-            renderAdminConfigPage(adminToken, adminSession, linksList, ordersList, catalogItems, couponsList, appSettings, flash),
+            renderAdminConfigPage(adminToken, adminSession, counts, appSettings, flash),
             method,
             respHeaders
           );
@@ -2101,10 +2494,9 @@ export function createAppServer(options = {}) {
           renderAdminLinksPage(
             adminToken,
             adminSession,
+            counts,
             linksList,
             ordersList,
-            catalogItems,
-            couponsList,
             appSettings,
             publicOrigin,
             lastToken,
@@ -2175,6 +2567,42 @@ export function createAppServer(options = {}) {
           deleteOrder(code);
           adminSession.flash = { type: "ok", message: `Encomenda ${code} apagada da RAM.` };
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/encomendas` });
+          res.end();
+          return;
+        }
+
+        if (action === "criar-chat") {
+          const clientName = (params.get("client_name") || "").trim().slice(0, 60);
+          const ttlMin = Number.parseInt(params.get("ttl_minutes") || String(CHAT_DEFAULT_TTL_MINUTES), 10);
+          const room = createChatRoom({
+            clientName: clientName || "Cliente",
+            ttlMinutes: ttlMin,
+            systemMessage: "Sala de chat iniciada. Todas as mensagens ficam apenas em memória temporária.",
+          });
+          adminSession.flash = { type: "ok", message: `Conversa com "${room.clientName}" criada.` };
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/chat/${room.token}` });
+          res.end();
+          return;
+        }
+
+        if (action === "chat-enviar") {
+          const chatToken = (params.get("chat_token") || "").trim();
+          const msgText = (params.get("message") || "").trim();
+          const room = getValidChatRoom(chatToken);
+          if (room && msgText) {
+            appendChatMessage(room, "admin", "Atendimento", msgText);
+            room.unreadByAdmin = 0;
+          }
+          res.writeHead(303, { ...respHeaders, Location: room ? `/admin/${adminToken}/chat/${chatToken}` : `/admin/${adminToken}/chat` });
+          res.end();
+          return;
+        }
+
+        if (action === "encerrar-chat") {
+          const chatToken = (params.get("chat_token") || "").trim();
+          deleteChatRoom(chatToken);
+          adminSession.flash = { type: "ok", message: "Conversa encerrada e apagada da memória RAM." };
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/chat` });
           res.end();
           return;
         }
@@ -2380,6 +2808,7 @@ export function createAppServer(options = {}) {
     clearInterval(sweep);
     for (const token of [...activeLinks.keys()]) deleteLink(token);
     for (const code of [...storedOrders.keys()]) deleteOrder(code);
+    for (const token of [...activeChats.keys()]) deleteChatRoom(token);
     adminSessions.clear();
   });
 
