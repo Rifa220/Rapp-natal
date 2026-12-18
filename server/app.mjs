@@ -27,6 +27,10 @@ const DEFAULT_KEY_FILE = path.join(__dirname, ".admin-key.json");
 const HOST = process.env.HOST || "127.0.0.1";
 const PORT = Number(process.env.PORT || 8080);
 const ENV_PUBLIC_URL = (process.env.PUBLIC_URL || "").trim().replace(/\/+$/, "");
+const ENV_MP_ACCESS_TOKEN = (process.env.MP_ACCESS_TOKEN || "").trim();
+const ENV_MP_WEBHOOK_SECRET = (process.env.MP_WEBHOOK_SECRET || "").trim();
+const ENV_MP_PAYER_EMAIL = (process.env.MP_PAYER_EMAIL || "").trim();
+const MP_API_BASE = "https://api.mercadopago.com";
 const DEFAULT_TTL_MINUTES = 2;
 const ALLOWED_TTL_MINUTES = new Set([1, 2, 5, 10, 15, 30]);
 const ORDER_STATUSES = ["Novo", "Em preparo", "Saiu para entrega", "Concluído"];
@@ -171,6 +175,53 @@ export function buildPixBrCode({ pixKey, merchantName, merchantCity, amount, txi
     "6304";
 
   return payload + crc16Ccitt(payload);
+}
+
+function verifyMercadoPagoSignature(req, dataId, webhookSecret) {
+  if (!webhookSecret) return true;
+  const xSig = String(req.headers["x-signature"] || "");
+  const xReqId = String(req.headers["x-request-id"] || "");
+  const parts = Object.fromEntries(
+    xSig.split(",").map((kv) => {
+      const idx = kv.indexOf("=");
+      return idx > 0 ? [kv.slice(0, idx).trim(), kv.slice(idx + 1).trim()] : ["", ""];
+    })
+  );
+  const ts = parts.ts || "";
+  const v1 = parts.v1 || "";
+  if (!ts || !v1 || !dataId) return false;
+  const manifest = `id:${dataId};request-id:${xReqId};ts:${ts};`;
+  const expected = crypto.createHmac("sha256", webhookSecret).update(manifest).digest("hex");
+  return safeEqual(expected, v1);
+}
+
+function readJsonBody(req, maxBytes = 16384) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error("BODY_TOO_LARGE"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error("INVALID_JSON"));
+      }
+    });
+    req.on("error", reject);
+  });
 }
 
 function getEnabledPaymentMethods(settings) {
@@ -1303,11 +1354,20 @@ function renderAdminOrdersPage(
               <button class="button sm" type="submit">Atualizar status</button>
             </form>
             <div class="card-actions-inline">
+              ${
+                !isPaid && order.mpPaymentId
+                  ? `<form method="POST" action="${escapeHtml(basePath)}/verificar-pix">
+                      <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+                      <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
+                      <button class="button sm primary" type="submit">Verificar Pix</button>
+                    </form>`
+                  : ""
+              }
               <form method="POST" action="${escapeHtml(basePath)}/pagamento-pedido">
                 <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
                 <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
                 <input type="hidden" name="payment_status" value="${nextPayStatus}">
-                <button class="button sm ${isPaid ? "" : "primary"}" type="submit">${nextPayLabel}</button>
+                <button class="button sm ${isPaid || order.mpPaymentId ? "" : "primary"}" type="submit">${nextPayLabel}</button>
               </form>
               ${order.chatToken ? `<a class="button sm" href="${escapeHtml(basePath)}/chat/${escapeHtml(order.chatToken)}">Abrir Chat</a>` : ""}
               <a class="button sm" href="${escapeHtml(orderWaUrl)}" target="_blank" rel="noreferrer noopener">WhatsApp</a>
@@ -1617,16 +1677,33 @@ function renderAdminConfigPage(
   adminSession,
   counts,
   settingsObj,
+  mpEnabled = false,
+  publicOrigin = "",
   flash = null
 ) {
   const basePath = `/admin/${adminToken}`;
+  const webhookUrl = publicOrigin ? `${publicOrigin}/webhook/mercadopago` : "/webhook/mercadopago";
+
+  const mpStatusCard = mpEnabled
+    ? `<div class="alert alert-success">
+        <strong>Mercado Pago Pix Automático: ATIVO</strong>
+        <div class="muted-small">Pagamentos aprovados liberam a encomenda automaticamente. URL do Webhook:</div>
+        <div class="copy-line"><code>${escapeHtml(webhookUrl)}</code></div>
+      </div>`
+    : `<div class="alert alert-info">
+        <strong>Mercado Pago Pix Automático: não configurado</strong>
+        <div class="muted-small">Para liberação automática de pedidos no Pix, adicione a variável <code>MP_ACCESS_TOKEN</code> no Render e configure o Webhook em:</div>
+        <div class="copy-line"><code>${escapeHtml(webhookUrl)}</code></div>
+      </div>`;
 
   const body = `
     <section class="panel panel-medium">
       <h1>Configurações</h1>
       <p class="lead-small">
-        Ajuste a taxa de entrega, o WhatsApp padrão para envio dos pedidos e o modelo padrão das mensagens de convite.
+        Ajuste a taxa de entrega, o recebimento via Pix automático (Mercado Pago) e o modelo padrão das mensagens de convite.
       </p>
+
+      ${mpStatusCard}
 
       <form class="order-form" method="POST" action="${escapeHtml(basePath)}/salvar-config">
         <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
@@ -1886,17 +1963,40 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
     .join("");
 
   let pixBlockHtml = "";
+  const isPaid = order.paymentStatus === "Pago";
   if (order.paymentMethod === "pix") {
-    if (order.pixBrCode) {
+    if (isPaid) {
       pixBlockHtml = `
-      <div class="pix-box">
+      <div class="pix-box pix-paid" data-pix-paid-box>
+        <strong>Pagamento Pix confirmado!</strong>
+        <p class="muted-small">Sua encomenda foi liberada automaticamente e já está em preparo.</p>
+      </div>`;
+    } else if (order.pixBrCode) {
+      const qrImgHtml = order.pixQrBuffer
+        ? `<div class="pix-qr-wrap"><img class="pix-qr-img" src="/pedido-status/${escapeHtml(order.statusToken)}/qr.png" alt="QR Code Pix" width="210" height="210"></div>`
+        : "";
+      const liveStatusLine = order.mpPaymentId
+        ? `<div class="pix-live-status" data-pix-live-status><span class="status-dot" aria-hidden="true"></span><span>Aguardando pagamento Pix... (liberação automática)</span></div>`
+        : "";
+      pixBlockHtml = `
+      <div class="pix-box" data-pix-pending-box>
         <div class="pix-box-head">
           <strong>Pague via Pix · ${escapeHtml(order.totalFormatted)}</strong>
-          <span class="badge">Copia e Cola</span>
+          <span class="badge">${order.mpPaymentId ? "Automático" : "Copia e Cola"}</span>
         </div>
-        <p class="muted-small">Copie o código abaixo, cole no app do seu banco (Pix → Copia e Cola) e envie o comprovante no chat do pedido.</p>
+        ${liveStatusLine}
+        ${qrImgHtml}
+        <p class="muted-small">${
+          order.mpPaymentId
+            ? "Escaneie o QR Code ou copie o código abaixo no app do seu banco. Assim que pagar, o pedido é liberado automaticamente nesta tela!"
+            : "Copie o código abaixo, cole no app do seu banco (Pix → Copia e Cola) e envie o comprovante no chat do pedido."
+        }</p>
         <pre class="invite-box" data-pix-code>${escapeHtml(order.pixBrCode)}</pre>
         <button class="button sm primary full" type="button" data-copy-pix>Copiar código Pix</button>
+      </div>
+      <div class="pix-box pix-paid" data-pix-paid-box hidden>
+        <strong>Pagamento Pix confirmado!</strong>
+        <p class="muted-small">Sua encomenda foi liberada automaticamente e já está em preparo.</p>
       </div>`;
     } else {
       pixBlockHtml = `
@@ -1907,13 +2007,27 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
     }
   }
 
+  const receiptLiveConfig =
+    order.mpPaymentId && !isPaid
+      ? {
+          "live-mode": "pix-status",
+          "live-endpoint": `/pedido-status/${order.statusToken}/api`,
+        }
+      : order.pixBrCode
+        ? { "live-mode": "receipt" }
+        : null;
+
   return renderLayout(
     "Encomenda Confirmada",
     `<section class="panel panel-narrow status-card">
       <div class="status-icon ok" aria-hidden="true">✓</div>
-      <h1>Encomenda recebida</h1>
-      <p>
-        Sua encomenda foi registrada e este link temporário foi apagado automaticamente.
+      <h1 data-receipt-title>${isPaid ? "Pagamento confirmado!" : "Encomenda recebida"}</h1>
+      <p data-receipt-subtitle>
+        ${
+          isPaid
+            ? "Seu pagamento via Pix foi confirmado e a encomenda já foi liberada automaticamente."
+            : "Sua encomenda foi registrada e este link temporário foi apagado automaticamente."
+        }
       </p>
 
       <div class="receipt-wrap">
@@ -1939,7 +2053,7 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
           </div>
           <div>
             <dt>Pagamento</dt>
-            <dd>${escapeHtml(order.paymentMethodLabel || "Pix")}${order.cashChangeFor ? ` (troco p/ ${escapeHtml(order.cashChangeFor)})` : ""}</dd>
+            <dd data-receipt-payment>${escapeHtml(order.paymentMethodLabel || "Pix")}${order.cashChangeFor ? ` (troco p/ ${escapeHtml(order.cashChangeFor)})` : ""} · <strong>${escapeHtml(order.paymentStatus || "Pendente")}</strong></dd>
           </div>
           <div>
             <dt>Entrega</dt>
@@ -1955,14 +2069,14 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
         ${pixBlockHtml}
 
         <div class="receipt-actions">
-          ${order.chatToken ? `<a class="button primary full" href="/chat/${escapeHtml(order.chatToken)}">Abrir chat do pedido (enviar comprovante)</a>` : ""}
+          ${order.chatToken ? `<a class="button primary full" href="/chat/${escapeHtml(order.chatToken)}">Abrir chat do pedido</a>` : ""}
           <a class="button full" href="${escapeHtml(waUrl)}" target="_blank" rel="noreferrer noopener">${waLabel}</a>
         </div>
       </div>
     </section>`,
     {
       centered: true,
-      liveConfig: order.pixBrCode ? { "live-mode": "receipt" } : null,
+      liveConfig: receiptLiveConfig,
     }
   );
 }
@@ -2102,12 +2216,81 @@ export function createAppServer(options = {}) {
   const couponsPath = options.couponsPath || COUPONS_PATH;
   const fixedPlainKey = options.adminKey || process.env.ADMIN_KEY || null;
   const publicUrlOverride = (options.publicUrl ?? ENV_PUBLIC_URL).trim().replace(/\/+$/, "");
+  const mpAccessToken = (options.mpAccessToken ?? ENV_MP_ACCESS_TOKEN).trim();
+  const mpWebhookSecret = (options.mpWebhookSecret ?? ENV_MP_WEBHOOK_SECRET).trim();
+  const mpPayerEmail = (options.mpPayerEmail ?? ENV_MP_PAYER_EMAIL).trim();
+  const mpFetch = options.mpFetch || globalThis.fetch;
   const overrideTtlMs = options.overrideTtlMs ? Number(options.overrideTtlMs) : null;
   const orderTtlMs = Number(options.orderTtlMs ?? ORDER_TTL_MS);
 
   let catalogItems = loadCatalog(catalogPath);
   let appSettings = loadSettings(settingsPath);
   let couponsList = loadCoupons(couponsPath);
+
+  async function createMercadoPagoPixCharge(orderCode, amount, clientName, publicOrigin) {
+    if (!mpAccessToken || typeof mpFetch !== "function") return null;
+    try {
+      const email = mpPayerEmail || `${orderCode.toLowerCase()}@appnatal.com`;
+      const bodyObj = {
+        transaction_amount: Number(amount.toFixed(2)),
+        description: `Encomenda ${orderCode} - App Natal`,
+        payment_method_id: "pix",
+        external_reference: orderCode,
+        payer: {
+          email,
+          first_name: (clientName || "Cliente").slice(0, 40),
+        },
+      };
+      if (publicOrigin && publicOrigin.startsWith("https://")) {
+        bodyObj.notification_url = `${publicOrigin}/webhook/mercadopago`;
+      }
+
+      const res = await mpFetch(`${MP_API_BASE}/v1/payments`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${mpAccessToken}`,
+          "Content-Type": "application/json",
+          "X-Idempotency-Key": orderCode,
+        },
+        body: JSON.stringify(bodyObj),
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      const tx = data?.point_of_interaction?.transaction_data;
+      if (!data?.id || !tx?.qr_code) return null;
+
+      let qrBuffer = null;
+      if (typeof tx.qr_code_base64 === "string" && tx.qr_code_base64.length > 32) {
+        const buf = Buffer.from(tx.qr_code_base64, "base64");
+        if (buf.length > 16 && buf[0] === 0x89 && buf[1] === 0x50) {
+          qrBuffer = buf;
+        }
+      }
+      return {
+        mpPaymentId: String(data.id),
+        pixBrCode: String(tx.qr_code),
+        pixQrBuffer: qrBuffer,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function fetchMercadoPagoPayment(mpPaymentId) {
+    if (!mpAccessToken || !mpPaymentId || typeof mpFetch !== "function") return null;
+    try {
+      const cleanId = String(mpPaymentId).replace(/[^0-9]/g, "");
+      if (!cleanId) return null;
+      const res = await mpFetch(`${MP_API_BASE}/v1/payments/${cleanId}`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${mpAccessToken}` },
+      });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
+    }
+  }
 
   function persistCatalog() {
     try {
@@ -2139,6 +2322,8 @@ export function createAppServer(options = {}) {
 
   const activeLinks = new Map();
   const storedOrders = new Map();
+  const ordersByStatusToken = new Map();
+  const ordersByMpPaymentId = new Map();
   const activeChats = new Map();
   const adminSessions = new Map();
 
@@ -2180,8 +2365,50 @@ export function createAppServer(options = {}) {
     const order = storedOrders.get(code);
     if (order) {
       clearTimeout(order.timer);
+      if (order.statusToken) ordersByStatusToken.delete(order.statusToken);
+      if (order.mpPaymentId) ordersByMpPaymentId.delete(order.mpPaymentId);
+      order.pixQrBuffer = null;
       storedOrders.delete(code);
     }
+  }
+
+  function approveOrderPaymentAutomatically(order) {
+    if (!order || order.paymentStatus === "Pago") return false;
+    order.paymentStatus = "Pago";
+    if (order.status === "Novo") {
+      order.status = "Em preparo";
+    }
+    const room = order.chatToken ? getValidChatRoom(order.chatToken) : null;
+    if (room) {
+      appendChatMessage(
+        room,
+        "system",
+        "Sistema",
+        `Pagamento Pix confirmado automaticamente! Encomenda ${order.code} liberada para preparo.`
+      );
+    }
+    return true;
+  }
+
+  async function syncOrderPaymentWithMercadoPago(order, force = false) {
+    if (!order || !order.mpPaymentId || order.paymentStatus === "Pago") {
+      return order?.paymentStatus === "Pago";
+    }
+    const now = Date.now();
+    if (!force && now - (order.lastMpCheckAt || 0) < 8000) {
+      return false;
+    }
+    order.lastMpCheckAt = now;
+    const mpData = await fetchMercadoPagoPayment(order.mpPaymentId);
+    if (!mpData) return false;
+
+    const amountOk = Number(mpData.transaction_amount || 0) >= Number(order.total || 0) - 0.01;
+    const refOk = !mpData.external_reference || mpData.external_reference === order.code;
+    if (mpData.status === "approved" && amountOk && refOk) {
+      approveOrderPaymentAutomatically(order);
+      return true;
+    }
+    return false;
   }
 
   function deleteChatRoom(token) {
@@ -2385,7 +2612,7 @@ export function createAppServer(options = {}) {
     return session;
   }
 
-  function saveOrderInRam(orderItems, couponRecord, paymentMethod, cashChangeFor, deliveryAddress, notes, linkLabel) {
+  async function saveOrderInRam(orderItems, couponRecord, paymentMethod, cashChangeFor, deliveryAddress, notes, linkLabel, publicOrigin) {
     purgeAllExpired();
     if (storedOrders.size >= MAX_STORED_ORDERS) {
       const oldestKey = storedOrders.keys().next().value;
@@ -2413,25 +2640,37 @@ export function createAppServer(options = {}) {
     const total = Math.round(Math.max(0, subtotal - discount + deliveryFee) * 100) / 100;
 
     const code = `PED-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+    const statusToken = crypto.randomBytes(20).toString("base64url");
     const now = Date.now();
     const expiresAt = now + orderTtlMs;
     const createdUtc = new Date(now).toISOString().replace("T", " ").slice(0, 19) + " UTC";
 
-    const timer = setTimeout(() => storedOrders.delete(code), orderTtlMs);
+    const timer = setTimeout(() => deleteOrder(code), orderTtlMs);
     if (typeof timer.unref === "function") timer.unref();
 
     const first = orderItems[0] || { id: "", name: "", unitPriceFormatted: "R$ 0,00", variant: "", quantity: 0 };
     const paymentMethodLabel = PAYMENT_METHODS[paymentMethod] || PAYMENT_METHODS.pix;
-    const pixBrCode =
-      paymentMethod === "pix" && settings.pixKey
-        ? buildPixBrCode({
-            pixKey: settings.pixKey,
-            merchantName: settings.pixMerchantName,
-            merchantCity: settings.pixMerchantCity,
-            amount: total,
-            txid: code,
-          })
-        : "";
+
+    let mpPaymentId = "";
+    let pixQrBuffer = null;
+    let pixBrCode = "";
+
+    if (paymentMethod === "pix" && total > 0) {
+      const mpCharge = await createMercadoPagoPixCharge(code, total, linkLabel, publicOrigin);
+      if (mpCharge) {
+        mpPaymentId = mpCharge.mpPaymentId;
+        pixBrCode = mpCharge.pixBrCode;
+        pixQrBuffer = mpCharge.pixQrBuffer;
+      } else if (settings.pixKey) {
+        pixBrCode = buildPixBrCode({
+          pixKey: settings.pixKey,
+          merchantName: settings.pixMerchantName,
+          merchantCity: settings.pixMerchantCity,
+          amount: total,
+          txid: code,
+        });
+      }
+    }
 
     const chatRoom = createChatRoom({
       clientName: linkLabel,
@@ -2442,12 +2681,16 @@ export function createAppServer(options = {}) {
 
     const order = {
       code,
+      statusToken,
       status: ORDER_STATUSES[0],
       paymentStatus: "Pendente",
       paymentMethod,
       paymentMethodLabel,
       cashChangeFor: paymentMethod === "cash" ? String(cashChangeFor || "").trim().slice(0, 20) : "",
+      mpPaymentId,
+      lastMpCheckAt: 0,
       pixBrCode,
+      pixQrBuffer,
       chatToken: chatRoom.token,
       linkLabel,
       items: orderItems,
@@ -2473,6 +2716,10 @@ export function createAppServer(options = {}) {
       timer,
     };
     storedOrders.set(code, order);
+    ordersByStatusToken.set(statusToken, order);
+    if (mpPaymentId) {
+      ordersByMpPaymentId.set(mpPaymentId, order);
+    }
     return order;
   }
 
@@ -2514,6 +2761,87 @@ export function createAppServer(options = {}) {
 
     if ((method === "GET" || method === "HEAD") && (pathname.startsWith("/assets/") || pathname === "/robots.txt")) {
       serveStaticAsset(req, res, pathname, respHeaders);
+      return;
+    }
+
+    // Webhook oficial do Mercado Pago: POST /webhook/mercadopago
+    if (pathname === "/webhook/mercadopago" && method === "POST") {
+      if (!mpAccessToken) {
+        sendJson(res, 200, { ok: true, ignored: true }, respHeaders);
+        return;
+      }
+      let payload = {};
+      try {
+        payload = await readJsonBody(req, 16384);
+      } catch {
+        sendJson(res, 400, { error: "invalid_json" }, respHeaders);
+        return;
+      }
+      const qIdx = (req.url || "").indexOf("?");
+      const qParams = qIdx >= 0 ? new URLSearchParams((req.url || "").slice(qIdx + 1)) : new URLSearchParams();
+      const paymentId = String(payload?.data?.id || qParams.get("data.id") || qParams.get("id") || "").replace(/[^0-9]/g, "");
+
+      if (paymentId && !verifyMercadoPagoSignature(req, paymentId, mpWebhookSecret)) {
+        sendJson(res, 401, { error: "invalid_signature" }, respHeaders);
+        return;
+      }
+
+      if (paymentId) {
+        const mpData = await fetchMercadoPagoPayment(paymentId);
+        if (mpData && mpData.status === "approved") {
+          const order =
+            ordersByMpPaymentId.get(paymentId) ||
+            (mpData.external_reference ? storedOrders.get(String(mpData.external_reference)) : null);
+          if (order && Number(mpData.transaction_amount || 0) >= Number(order.total || 0) - 0.01) {
+            approveOrderPaymentAutomatically(order);
+          }
+        }
+      }
+      sendJson(res, 200, { ok: true }, respHeaders);
+      return;
+    }
+
+    // QR Code oficial Pix em RAM: GET /pedido-status/<statusToken>/qr.png
+    const pixQrMatch = /^\/pedido-status\/([A-Za-z0-9_-]{20,64})\/qr\.png$/.exec(pathname);
+    if (pixQrMatch && (method === "GET" || method === "HEAD")) {
+      const order = ordersByStatusToken.get(pixQrMatch[1]);
+      if (!order || !order.pixQrBuffer) {
+        res.writeHead(404, respHeaders);
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        ...respHeaders,
+        "Content-Type": "image/png",
+        "Content-Length": String(order.pixQrBuffer.length),
+      });
+      res.end(method === "HEAD" ? undefined : order.pixQrBuffer);
+      return;
+    }
+
+    // Status de pagamento em tempo real para a tela do cliente: GET /pedido-status/<statusToken>/api
+    const pixStatusMatch = /^\/pedido-status\/([A-Za-z0-9_-]{20,64})\/api$/.exec(pathname);
+    if (pixStatusMatch && method === "GET") {
+      const order = ordersByStatusToken.get(pixStatusMatch[1]);
+      if (!order) {
+        sendJson(res, 404, { found: false }, respHeaders);
+        return;
+      }
+      if (order.paymentStatus !== "Pago" && order.mpPaymentId) {
+        await syncOrderPaymentWithMercadoPago(order, false);
+      }
+      sendJson(
+        res,
+        200,
+        {
+          found: true,
+          code: order.code,
+          status: order.status,
+          paymentStatus: order.paymentStatus,
+          paid: order.paymentStatus === "Pago",
+        },
+        respHeaders
+      );
       return;
     }
 
@@ -2869,16 +3197,18 @@ export function createAppServer(options = {}) {
         }
 
         const linkLabel = freshSession.label;
+        const publicOrigin = getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride);
         deleteLink(token);
 
-        const order = saveOrderInRam(
+        const order = await saveOrderInRam(
           selectedOrderItems,
           matchedCoupon,
           paymentMethod,
           cashChangeFor,
           deliveryAddress,
           notes,
-          linkLabel
+          linkLabel,
+          publicOrigin
         );
         sendHtml(res, 200, renderOrderConfirmedPage(order, appSettings), "GET", respHeaders);
         return;
@@ -3041,7 +3371,7 @@ export function createAppServer(options = {}) {
 
     // Painel autenticado do Admin (6 páginas separadas, sem limite de tempo)
     const adminMatch =
-      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|exportar-pedidos|exportar-catalogo|gerar-link|revogar-link|status-pedido|pagamento-pedido|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|chat-enviar-link|chat-apagar-msg|chat-limpar|chat-estender|encerrar-chat|adicionar-produto|editar-produto|remover-produto|importar-catalogo|adicionar-cupom|remover-cupom|salvar-config|sair))?(?:\/([A-Za-z0-9_-]{20,64}))?$/.exec(
+      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|exportar-pedidos|exportar-catalogo|gerar-link|revogar-link|status-pedido|pagamento-pedido|verificar-pix|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|chat-enviar-link|chat-apagar-msg|chat-limpar|chat-estender|encerrar-chat|adicionar-produto|editar-produto|remover-produto|importar-catalogo|adicionar-cupom|remover-cupom|salvar-config|sair))?(?:\/([A-Za-z0-9_-]{20,64}))?$/.exec(
         pathname
       );
     if (adminMatch) {
@@ -3152,7 +3482,7 @@ export function createAppServer(options = {}) {
           sendHtml(
             res,
             200,
-            renderAdminConfigPage(adminToken, adminSession, counts, appSettings, flash),
+            renderAdminConfigPage(adminToken, adminSession, counts, appSettings, Boolean(mpAccessToken), publicOrigin, flash),
             method,
             respHeaders
           );
@@ -3228,6 +3558,20 @@ export function createAppServer(options = {}) {
           if (order && ORDER_STATUSES.includes(nextStatus)) {
             order.status = nextStatus;
             adminSession.flash = { type: "ok", message: `Encomenda ${code} atualizada para "${nextStatus}".` };
+          }
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/encomendas` });
+          res.end();
+          return;
+        }
+
+        if (action === "verificar-pix") {
+          const code = (params.get("order_code") || "").trim();
+          const order = storedOrders.get(code);
+          if (order && order.mpPaymentId) {
+            const approved = await syncOrderPaymentWithMercadoPago(order, true);
+            adminSession.flash = approved
+              ? { type: "ok", message: `Pix da encomenda ${code} confirmado e pedido liberado!` }
+              : { type: "error", message: `Pix de ${code} ainda consta como pendente no Mercado Pago.` };
           }
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/encomendas` });
           res.end();

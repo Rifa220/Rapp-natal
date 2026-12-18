@@ -299,8 +299,20 @@ export function auditServerCode(serverPath) {
     errors.push("[SERVER] Endereço '0.0.0.0' encontrado em server/app.mjs — use apenas loopback local");
   }
 
-  if (/\bfetch\s*\(|https\.request|http\.request|net\.connect|tls\.connect/.test(code)) {
-    errors.push("[SERVER] Chamada de rede de saída detectada em server/app.mjs (proibido para evitar vazamento de IP)");
+  if (/https\.request|http\.request|net\.connect|tls\.connect/.test(code)) {
+    errors.push("[SERVER] Chamada de socket/rede não autorizada detectada em server/app.mjs");
+  }
+
+  const externalUrlsInServer = [...code.matchAll(/https?:\/\/[a-zA-Z0-9._-]+/g)].map((m) => m[0].toLowerCase());
+  const allowedServerHosts = new Set([
+    "https://api.mercadopago.com",
+    "https://wa.me",
+    "http://127.0.0.1",
+  ]);
+  for (const url of externalUrlsInServer) {
+    if (!allowedServerHosts.has(url)) {
+      errors.push(`[SERVER] URL externa não autorizada em server/app.mjs: ${url}`);
+    }
   }
 
   const codeWithoutAllowedScriptTag = code.replaceAll('<script src="/assets/live.js" defer></script>', "");

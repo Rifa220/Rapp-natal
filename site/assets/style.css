@@ -522,6 +522,12 @@ h2 {
   border: 1px solid var(--accent-border);
 }
 
+.alert-info {
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+}
+
 .copy-line {
   margin-top: 0.6rem;
 }
@@ -1193,6 +1199,40 @@ h2 {
 .pix-box p {
   margin: 0;
   max-width: none;
+}
+
+.pix-box[hidden] {
+  display: none;
+}
+
+.pix-live-status {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.pix-qr-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 0.85rem;
+  background: #ffffff;
+  border-radius: var(--radius-sm);
+  margin: 0.35rem auto;
+  width: fit-content;
+}
+
+.pix-qr-img {
+  display: block;
+  width: 210px;
+  height: 210px;
+}
+
+.pix-paid {
+  border-color: var(--accent);
+  background: rgba(16, 185, 129, 0.16);
 }
 
 .receipt-actions {

@@ -34,6 +34,44 @@
     });
   }
 
+  if (mode === "pix-status" && endpoint) {
+    const pendingBox = document.querySelector("[data-pix-pending-box]");
+    const paidBox = document.querySelector("[data-pix-paid-box]");
+    const titleEl = document.querySelector("[data-receipt-title]");
+    const subtitleEl = document.querySelector("[data-receipt-subtitle]");
+    const payRowEl = document.querySelector("[data-receipt-payment]");
+    let paidDone = false;
+
+    async function checkPixStatus() {
+      if (paidDone || document.hidden) return;
+      try {
+        const res = await fetch(endpoint, { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.paid) {
+          paidDone = true;
+          if (pendingBox) pendingBox.hidden = true;
+          if (paidBox) paidBox.hidden = false;
+          if (titleEl) titleEl.textContent = "Pagamento confirmado!";
+          if (subtitleEl) {
+            subtitleEl.textContent = "Seu pagamento via Pix foi confirmado e a encomenda já foi liberada automaticamente.";
+          }
+          if (payRowEl) {
+            payRowEl.innerHTML = "Pix · <strong>Pago</strong>";
+          }
+        }
+      } catch {
+        // Tenta novamente no próximo ciclo
+      }
+    }
+
+    setInterval(checkPixStatus, 3000);
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden) checkPixStatus();
+    });
+    return;
+  }
+
   if (!mode || !endpoint) return;
 
   const tab = body.dataset.liveTab || "";
