@@ -811,10 +811,106 @@ h2 {
   transform: translateY(-1px);
 }
 
-.product-card:has(input:checked) {
+.product-card:has(input:checked),
+.product-card:has(select.qty-select option:checked:not([value="0"])) {
   border-color: var(--accent);
   background: rgba(16, 185, 129, 0.08);
   box-shadow: 0 0 0 1px var(--accent), 0 10px 24px rgba(16, 185, 129, 0.12);
+}
+
+.product-card-multi {
+  cursor: default;
+}
+
+.product-desc-flush {
+  padding-left: 0;
+}
+
+.product-card-controls {
+  display: flex;
+  gap: 0.65rem;
+  margin-top: auto;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--border);
+}
+
+.mini-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  flex: 1;
+}
+
+.mini-field label {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.mini-field select {
+  width: 100%;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 0.45rem 0.6rem;
+  font: inherit;
+  font-size: 0.88rem;
+}
+
+.search-form {
+  display: flex;
+  gap: 0.55rem;
+  margin-bottom: 0.9rem;
+  flex-wrap: wrap;
+}
+
+.search-form input {
+  flex: 1;
+  min-width: 200px;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 0.52rem 0.85rem;
+  font: inherit;
+  font-size: 0.9rem;
+}
+
+.search-form input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.18);
+}
+
+.ranking-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.ranking-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.65rem 0.9rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.ranking-pos {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--accent);
+  min-width: 24px;
+}
+
+.ranking-name {
+  flex: 1;
+  font-size: 0.92rem;
 }
 
 .product-card:has(input:focus-visible) {

@@ -21,6 +21,7 @@ const PROJECT_ROOT = path.resolve(__dirname, "..");
 const SITE_DIR = path.join(PROJECT_ROOT, "site");
 const CATALOG_PATH = path.join(__dirname, "catalog.json");
 const SETTINGS_PATH = path.join(__dirname, "settings.json");
+const COUPONS_PATH = path.join(__dirname, "coupons.json");
 const DEFAULT_KEY_FILE = path.join(__dirname, ".admin-key.json");
 
 const HOST = process.env.HOST || "127.0.0.1";
@@ -32,7 +33,7 @@ const ORDER_STATUSES = ["Novo", "Em preparo", "Saiu para entrega", "Concluído"]
 const ORDER_TTL_MS = Number(process.env.ORDER_TTL_MS || 24 * 60 * 60 * 1000);
 const MAX_ACTIVE_LINKS = 500;
 const MAX_STORED_ORDERS = 500;
-const MAX_BODY_BYTES = 8192;
+const MAX_BODY_BYTES = 32768;
 
 const PRIVACY_HEADERS = {
   "Content-Security-Policy":
@@ -91,6 +92,28 @@ function sanitizePhoneDigits(raw) {
 
 function saveSettingsFile(settings, settingsPath = SETTINGS_PATH) {
   fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n", "utf8");
+}
+
+function loadCoupons(couponsPath = COUPONS_PATH) {
+  if (!fs.existsSync(couponsPath)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(couponsPath, "utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCouponsFile(coupons, couponsPath = COUPONS_PATH) {
+  fs.writeFileSync(couponsPath, JSON.stringify(coupons, null, 2) + "\n", "utf8");
+}
+
+function normalizeCouponCode(raw) {
+  return String(raw || "")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, "")
+    .slice(0, 24);
 }
 
 function parseMoneyInput(raw) {
@@ -354,19 +377,77 @@ function buildWhatsAppUrl(text, phoneDigits = "") {
   return `${base}?text=${encodeURIComponent(text)}`;
 }
 
+function formatOrderItemsInline(order) {
+  if (Array.isArray(order.items) && order.items.length > 0) {
+    return order.items
+      .map((it) => `${it.name}${it.variant ? ` (${it.variant})` : ""} × ${it.quantity}`)
+      .join(" | ");
+  }
+  return `${order.itemName || ""}${order.variant ? ` (${order.variant})` : ""} × ${order.quantity || 1}`;
+}
+
 function buildOrderWhatsAppMessage(order) {
+  const itemLines =
+    Array.isArray(order.items) && order.items.length > 0
+      ? order.items.map(
+          (it) => `• ${it.name}${it.variant ? ` (${it.variant})` : ""} × ${it.quantity} — ${it.lineTotalFormatted}`
+        )
+      : [`• ${order.itemName}${order.variant ? ` (${order.variant})` : ""} × ${order.quantity}`];
+
   const lines = [
     `*Encomenda ${order.code}*`,
     order.linkLabel ? `Cliente: ${order.linkLabel}` : null,
-    `Item: ${order.itemName}${order.variant ? ` (${order.variant})` : ""} × ${order.quantity}`,
+    "Itens:",
+    ...itemLines,
+    order.discount > 0
+      ? `Cupom (${order.couponCode}): -${order.discountFormatted}`
+      : null,
     order.deliveryFee > 0
       ? `${order.deliveryFeeLabel}: ${order.deliveryFeeFormatted}`
       : null,
-    `Total: ${order.totalFormatted}`,
+    `*Total: ${order.totalFormatted}*`,
     `Endereço de entrega: ${order.deliveryAddress}`,
     order.notes ? `Observações: ${order.notes}` : null,
   ].filter(Boolean);
   return lines.join("\n");
+}
+
+function buildOrdersTxtReport(ordersList) {
+  const totalRevenue = ordersList.reduce((acc, o) => acc + Number(o.total || 0), 0);
+  const totalDiscount = ordersList.reduce((acc, o) => acc + Number(o.discount || 0), 0);
+  const generatedUtc = new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC";
+
+  const lines = [
+    "========================================",
+    "RELATÓRIO DE ENCOMENDAS — APP NATAL",
+    `Gerado em: ${generatedUtc}`,
+    `Total de encomendas: ${ordersList.length}`,
+    `Descontos aplicados: ${formatBrl(totalDiscount)}`,
+    `Faturamento total: ${formatBrl(totalRevenue)}`,
+    "========================================",
+    "",
+  ];
+
+  if (ordersList.length === 0) {
+    lines.push("Nenhuma encomenda registrada em memória.");
+    return lines.join("\n") + "\n";
+  }
+
+  for (const order of ordersList) {
+    lines.push(`[${order.code}] (${order.status}) — ${order.createdUtc}`);
+    if (order.linkLabel) lines.push(`Cliente: ${order.linkLabel}`);
+    for (const it of order.items || []) {
+      lines.push(`  - ${it.name}${it.variant ? ` (${it.variant})` : ""} × ${it.quantity} = ${it.lineTotalFormatted}`);
+    }
+    if (order.discount > 0) lines.push(`  Cupom ${order.couponCode}: -${order.discountFormatted}`);
+    if (order.deliveryFee > 0) lines.push(`  ${order.deliveryFeeLabel}: ${order.deliveryFeeFormatted}`);
+    lines.push(`  TOTAL: ${order.totalFormatted}`);
+    lines.push(`  Endereço: ${order.deliveryAddress}`);
+    if (order.notes) lines.push(`  Obs.: ${order.notes}`);
+    lines.push("----------------------------------------");
+  }
+
+  return lines.join("\n") + "\n";
 }
 
 function renderAdminShell(adminToken, adminSession, activeTab, counts, contentHtml, flash = null) {
@@ -385,6 +466,7 @@ function renderAdminShell(adminToken, adminSession, activeTab, counts, contentHt
     { id: "links", label: "Links", href: basePath, count: counts.links },
     { id: "encomendas", label: "Encomendas", href: `${basePath}/encomendas`, count: counts.orders },
     { id: "produtos", label: "Produtos", href: `${basePath}/produtos`, count: counts.products },
+    { id: "cupons", label: "Cupons", href: `${basePath}/cupons`, count: counts.coupons },
     { id: "config", label: "Configurações", href: `${basePath}/config`, count: null },
   ];
 
@@ -408,6 +490,7 @@ function renderAdminShell(adminToken, adminSession, activeTab, counts, contentHt
     links: "App Natal · Links",
     encomendas: "App Natal · Encomendas",
     produtos: "App Natal · Produtos",
+    cupons: "App Natal · Cupons",
     config: "App Natal · Configurações",
   };
 
@@ -424,6 +507,7 @@ function renderAdminLinksPage(
   activeLinksList,
   ordersList,
   catalogList,
+  couponsList,
   settingsObj,
   publicOrigin,
   lastCreatedToken = "",
@@ -586,7 +670,7 @@ function renderAdminLinksPage(
     adminToken,
     adminSession,
     "links",
-    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length },
+    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length, coupons: couponsList.length },
     body,
     flash
   );
@@ -598,38 +682,101 @@ function renderAdminOrdersPage(
   activeLinksList,
   ordersList,
   catalogList,
+  couponsList,
   flash = null,
-  statusFilter = ""
+  statusFilter = "",
+  searchQuery = ""
 ) {
   const basePath = `/admin/${adminToken}`;
   const ordersHref = `${basePath}/encomendas`;
   const totalRevenue = ordersList.reduce((acc, o) => acc + Number(o.total || 0), 0);
   const newCount = ordersList.filter((o) => o.status === "Novo").length;
-  const filteredOrders = statusFilter
-    ? ordersList.filter((o) => o.status === statusFilter)
-    : ordersList;
+  const qNorm = searchQuery.toLowerCase();
+
+  const filteredOrders = ordersList.filter((o) => {
+    if (statusFilter && o.status !== statusFilter) return false;
+    if (!qNorm) return true;
+    const haystack = [
+      o.code,
+      o.linkLabel,
+      o.deliveryAddress,
+      o.notes,
+      o.couponCode,
+      formatOrderItemsInline(o),
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return haystack.includes(qNorm);
+  });
+
+  // Ranking de produtos mais pedidos em RAM
+  const rankingMap = new Map();
+  for (const order of ordersList) {
+    for (const it of order.items || []) {
+      const prev = rankingMap.get(it.name) || { name: it.name, qty: 0, revenue: 0 };
+      prev.qty += Number(it.quantity || 0);
+      prev.revenue += Number(it.lineTotal || 0);
+      rankingMap.set(it.name, prev);
+    }
+  }
+  const topItems = [...rankingMap.values()].sort((a, b) => b.qty - a.qty || b.revenue - a.revenue).slice(0, 5);
+
+  const rankingHtml =
+    topItems.length > 0
+      ? `<section class="panel">
+          <div class="panel-head">
+            <h2>Mais pedidos (em RAM)</h2>
+          </div>
+          <div class="ranking-list">
+            ${topItems
+              .map(
+                (item, idx) => `
+              <div class="ranking-row">
+                <span class="ranking-pos">#${idx + 1}</span>
+                <strong class="ranking-name">${escapeHtml(item.name)}</strong>
+                <span class="badge badge-neutral">${escapeHtml(item.qty)} un.</span>
+                <span class="price">${escapeHtml(formatBrl(item.revenue))}</span>
+              </div>`
+              )
+              .join("")}
+          </div>
+        </section>`
+      : "";
+
+  const qSuffix = searchQuery ? `&q=${encodeURIComponent(searchQuery)}` : "";
+  const allHref = searchQuery ? `${ordersHref}?q=${encodeURIComponent(searchQuery)}` : ordersHref;
 
   const statusFilterHtml = `
     <div class="filter-bar" role="navigation" aria-label="Filtrar encomendas por status">
-      <a class="filter-pill${!statusFilter ? " active" : ""}" href="${escapeHtml(ordersHref)}">Todos (${ordersList.length})</a>
+      <a class="filter-pill${!statusFilter ? " active" : ""}" href="${escapeHtml(allHref)}">Todos (${ordersList.length})</a>
       ${ORDER_STATUSES.map((st) => {
         const count = ordersList.filter((o) => o.status === st).length;
         const activeClass = statusFilter === st ? " active" : "";
-        return `<a class="filter-pill${activeClass}" href="${escapeHtml(ordersHref)}?status=${encodeURIComponent(st)}">${escapeHtml(st)} (${count})</a>`;
+        return `<a class="filter-pill${activeClass}" href="${escapeHtml(ordersHref)}?status=${encodeURIComponent(st)}${qSuffix}">${escapeHtml(st)} (${count})</a>`;
       }).join("")}
     </div>`;
+
+  const searchFormHtml = `
+    <form class="search-form" method="GET" action="${escapeHtml(ordersHref)}">
+      ${statusFilter ? `<input type="hidden" name="status" value="${escapeHtml(statusFilter)}">` : ""}
+      <input name="q" type="search" maxlength="80" value="${escapeHtml(searchQuery)}" placeholder="Buscar por código, cliente, produto ou endereço...">
+      <button class="button sm" type="submit">Buscar</button>
+      ${searchQuery ? `<a class="button sm" href="${escapeHtml(statusFilter ? `${ordersHref}?status=${encodeURIComponent(statusFilter)}` : ordersHref)}">Limpar</a>` : ""}
+    </form>`;
 
   const ordersHtml =
     filteredOrders.length === 0
       ? `<div class="empty-state">${
-          statusFilter
-            ? `Nenhuma encomenda com status "${escapeHtml(statusFilter)}".`
+          statusFilter || searchQuery
+            ? "Nenhuma encomenda encontrada para esse filtro ou busca."
             : "Nenhuma encomenda recebida ainda. Assim que um cliente confirmar, ela aparece aqui."
         }</div>`
       : filteredOrders
           .map((order) => {
             const orderMsg = buildOrderWhatsAppMessage(order);
             const orderWaUrl = buildWhatsAppUrl(orderMsg);
+            const itemsSummary = formatOrderItemsInline(order);
             return `
         <article class="item-card">
           <div class="item-card-head">
@@ -637,14 +784,20 @@ function renderAdminOrdersPage(
               <code>${escapeHtml(order.code)}</code>
               <span class="badge ${statusBadgeClass(order.status)}">${escapeHtml(order.status)}</span>
               ${order.linkLabel ? `<span class="badge badge-neutral">${escapeHtml(order.linkLabel)}</span>` : ""}
+              ${order.couponCode ? `<span class="badge badge-blue">Cupom ${escapeHtml(order.couponCode)}</span>` : ""}
             </div>
             <span class="muted-small">${escapeHtml(order.createdUtc)}</span>
           </div>
           <dl class="summary-list compact">
             <div>
-              <dt>Item</dt>
-              <dd>${escapeHtml(order.itemName)}${order.variant ? ` (${escapeHtml(order.variant)})` : ""} × ${escapeHtml(order.quantity)}</dd>
+              <dt>Itens</dt>
+              <dd>${escapeHtml(itemsSummary)}</dd>
             </div>
+            ${
+              order.discount > 0
+                ? `<div><dt>Desconto</dt><dd>-${escapeHtml(order.discountFormatted)} (${escapeHtml(order.couponCode)})</dd></div>`
+                : ""
+            }
             <div>
               <dt>Total</dt>
               <dd class="price">${escapeHtml(order.totalFormatted)}${order.deliveryFee > 0 ? ` (entrega ${escapeHtml(order.deliveryFeeFormatted)})` : ""}</dd>
@@ -687,13 +840,18 @@ function renderAdminOrdersPage(
           })
           .join("");
 
-  const clearOrdersForm =
-    ordersList.length > 0
-      ? `<form method="POST" action="${escapeHtml(basePath)}/limpar-pedidos">
-          <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
-          <button class="button sm danger" type="submit">Limpar todas</button>
-        </form>`
-      : "";
+  const orderHeaderActions = `
+    <div class="card-actions-inline">
+      ${ordersList.length > 0 ? `<a class="button sm" href="${escapeHtml(basePath)}/exportar-pedidos">Baixar relatório (.txt)</a>` : ""}
+      ${
+        ordersList.length > 0
+          ? `<form method="POST" action="${escapeHtml(basePath)}/limpar-pedidos">
+              <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+              <button class="button sm danger" type="submit">Limpar todas</button>
+            </form>`
+          : ""
+      }
+    </div>`;
 
   const body = `
     <section class="stats-grid" aria-label="Resumo das encomendas">
@@ -711,14 +869,17 @@ function renderAdminOrdersPage(
       </div>
     </section>
 
+    ${rankingHtml}
+
     <section class="panel">
       <div class="panel-head">
         <div class="section-heading">
           <h1>Encomendas recebidas</h1>
           <span class="count-pill">${filteredOrders.length}</span>
         </div>
-        ${clearOrdersForm}
+        ${orderHeaderActions}
       </div>
+      ${searchFormHtml}
       ${statusFilterHtml}
       <div class="stack-list">
         ${ordersHtml}
@@ -729,7 +890,7 @@ function renderAdminOrdersPage(
     adminToken,
     adminSession,
     "encomendas",
-    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length },
+    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length, coupons: couponsList.length },
     body,
     flash
   );
@@ -741,6 +902,7 @@ function renderAdminProductsPage(
   activeLinksList,
   ordersList,
   catalogList,
+  couponsList,
   flash = null
 ) {
   const basePath = `/admin/${adminToken}`;
@@ -808,6 +970,7 @@ function renderAdminProductsPage(
             <h1>Catálogo de produtos</h1>
             <span class="count-pill">${catalogList.length}</span>
           </div>
+          <a class="button sm" href="${escapeHtml(basePath)}/exportar-catalogo">Baixar backup (.json)</a>
         </div>
         <div class="stack-list">
           ${catalogAdminHtml}
@@ -840,6 +1003,20 @@ function renderAdminProductsPage(
           </div>
           <button class="button primary" type="submit">Adicionar ao catálogo</button>
         </form>
+
+        <hr class="panel-divider">
+
+        <details class="invite-editor">
+          <summary>Restaurar catálogo de um backup (.json)</summary>
+          <form class="order-form compact-form" method="POST" action="${escapeHtml(basePath)}/importar-catalogo">
+            <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+            <div class="form-row">
+              <label for="catalog_json">Cole o conteúdo do arquivo <code>catalog-backup.json</code></label>
+              <textarea id="catalog_json" name="catalog_json" rows="6" maxlength="24000" placeholder='[{"name":"Item","price":"R$ 50,00","priceValue":50,"description":"...","variants":["P","M"]}]' required></textarea>
+            </div>
+            <button class="button sm primary" type="submit">Restaurar catálogo</button>
+          </form>
+        </details>
       </section>
     </div>`;
 
@@ -847,7 +1024,102 @@ function renderAdminProductsPage(
     adminToken,
     adminSession,
     "produtos",
-    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length },
+    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length, coupons: couponsList.length },
+    body,
+    flash
+  );
+}
+
+function renderAdminCouponsPage(
+  adminToken,
+  adminSession,
+  activeLinksList,
+  ordersList,
+  catalogList,
+  couponsList,
+  flash = null
+) {
+  const basePath = `/admin/${adminToken}`;
+
+  const couponsHtml =
+    couponsList.length === 0
+      ? `<div class="empty-state">Nenhum cupom cadastrado. Crie um cupom ao lado (ex.: NATAL10).</div>`
+      : couponsList
+          .map((c) => {
+            const valueLabel = c.type === "fixed" ? formatBrl(c.value) : `${c.value}%`;
+            const limitLabel = c.maxUses > 0 ? `${c.usedCount || 0} / ${c.maxUses} usos` : `${c.usedCount || 0} usos (ilimitado)`;
+            const exhausted = c.maxUses > 0 && (c.usedCount || 0) >= c.maxUses;
+            return `
+            <article class="item-card">
+              <div class="item-card-head">
+                <div class="section-heading">
+                  <code>${escapeHtml(c.code)}</code>
+                  <span class="badge ${exhausted ? "badge-neutral" : ""}">${exhausted ? "Esgotado" : `-${escapeHtml(valueLabel)}`}</span>
+                </div>
+                <span class="muted-small">${escapeHtml(limitLabel)}</span>
+              </div>
+              <div class="card-actions">
+                <form method="POST" action="${escapeHtml(basePath)}/remover-cupom">
+                  <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+                  <input type="hidden" name="coupon_code" value="${escapeHtml(c.code)}">
+                  <button class="button sm danger" type="submit">Remover cupom</button>
+                </form>
+              </div>
+            </article>`;
+          })
+          .join("");
+
+  const body = `
+    <div class="admin-columns admin-columns-top">
+      <section class="panel">
+        <div class="panel-head">
+          <div class="section-heading">
+            <h1>Cupons de desconto</h1>
+            <span class="count-pill">${couponsList.length}</span>
+          </div>
+        </div>
+        <div class="stack-list">
+          ${couponsHtml}
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Criar novo cupom</h2>
+        </div>
+        <form class="order-form compact-form" method="POST" action="${escapeHtml(basePath)}/adicionar-cupom">
+          <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+          <div class="form-row">
+            <label for="coupon_code">Código do cupom (letras e números)</label>
+            <input id="coupon_code" name="code" type="text" maxlength="24" placeholder="Ex.: VIP15" required>
+          </div>
+          <div class="inline-pair">
+            <div class="form-row">
+              <label for="coupon_type">Tipo de desconto</label>
+              <select id="coupon_type" name="type">
+                <option value="percent">Porcentagem (%)</option>
+                <option value="fixed">Valor fixo (R$)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="coupon_value">Valor</label>
+              <input id="coupon_value" name="value" type="text" maxlength="10" placeholder="10 ou 20,00" required>
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="coupon_max">Limite de usos (0 = ilimitado)</label>
+            <input id="coupon_max" name="max_uses" type="number" min="0" max="10000" value="0">
+          </div>
+          <button class="button primary" type="submit">Criar cupom</button>
+        </form>
+      </section>
+    </div>`;
+
+  return renderAdminShell(
+    adminToken,
+    adminSession,
+    "cupons",
+    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length, coupons: couponsList.length },
     body,
     flash
   );
@@ -859,6 +1131,7 @@ function renderAdminConfigPage(
   activeLinksList,
   ordersList,
   catalogList,
+  couponsList,
   settingsObj,
   flash = null
 ) {
@@ -899,60 +1172,75 @@ function renderAdminConfigPage(
     adminToken,
     adminSession,
     "config",
-    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length },
+    { links: activeLinksList.length, orders: ordersList.length, products: catalogList.length, coupons: couponsList.length },
     body,
     flash
   );
 }
 
-function renderOrderPage(token, session, catalog, settings, errorMsg = "", previous = {}) {
+function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, errorMsg = "", previous = {}) {
   const remainingMs = Math.max(0, session.expiresAt - Date.now());
   const entryPath = `/pedido/${token}`;
-  const selectedId = previous.productId || (catalog[0] ? catalog[0].id : "");
-  const variantVal = previous.variant || "";
-  const quantityVal = previous.quantity || "1";
   const addressVal = previous.deliveryAddress || "";
   const notesVal = previous.notes || "";
+  const couponVal = previous.couponCode || "";
+  const prevQtys = previous.quantities || {};
+  const prevVars = previous.variants || {};
   const ttlClass = ALLOWED_TTL_MINUTES.has(session.ttlMinutes) ? `ttl-${session.ttlMinutes}m` : "ttl-2m";
 
-  const allVariants = [...new Set(catalog.flatMap((item) => (Array.isArray(item.variants) ? item.variants : [])))];
+  const qtyOptions = Array.from({ length: 21 }, (_, n) => n);
 
   const optionsHtml = catalog
     .map((item) => {
-      const variantsMeta =
+      const selectedQty = Number.parseInt(prevQtys[item.id] ?? (catalog.length === 1 ? "1" : "0"), 10) || 0;
+      const selectedVar = prevVars[item.id] || (Array.isArray(item.variants) && item.variants[0] ? item.variants[0] : "");
+
+      const variantSelect =
         Array.isArray(item.variants) && item.variants.length > 0
-          ? `<div class="variant-tags">${item.variants.map((v) => `<span class="variant-tag">${escapeHtml(v)}</span>`).join("")}</div>`
+          ? `<div class="mini-field">
+              <label for="var_${escapeHtml(item.id)}">Opção</label>
+              <select id="var_${escapeHtml(item.id)}" name="var_${escapeHtml(item.id)}">
+                ${item.variants
+                  .map(
+                    (v) =>
+                      `<option value="${escapeHtml(v)}" ${v === selectedVar ? "selected" : ""}>${escapeHtml(v)}</option>`
+                  )
+                  .join("")}
+              </select>
+            </div>`
           : "";
+
       return `
-      <label class="product-card">
+      <div class="product-card product-card-multi">
         <div class="product-card-top">
-          <span class="product-title-wrap">
-            <input type="radio" name="product_id" value="${escapeHtml(item.id)}" ${item.id === selectedId ? "checked" : ""} required>
-            <span class="product-name">${escapeHtml(item.name)}</span>
-          </span>
+          <span class="product-name">${escapeHtml(item.name)}</span>
           <span class="price">${escapeHtml(item.price)}</span>
         </div>
-        <p class="product-desc">${escapeHtml(item.description)}</p>
-        ${variantsMeta}
-      </label>`;
+        <p class="product-desc product-desc-flush">${escapeHtml(item.description || "")}</p>
+        <div class="product-card-controls">
+          <div class="mini-field">
+            <label for="qty_${escapeHtml(item.id)}">Qtd.</label>
+            <select class="qty-select" id="qty_${escapeHtml(item.id)}" name="qty_${escapeHtml(item.id)}">
+              ${qtyOptions
+                .map(
+                  (n) =>
+                    `<option value="${n}" ${n === selectedQty ? "selected" : ""}>${n === 0 ? "0" : `${n}×`}</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+          ${variantSelect}
+        </div>
+      </div>`;
     })
     .join("");
 
-  const variantSelectHtml =
-    allVariants.length > 0
-      ? `<div class="form-row">
-          <label for="variant">Opção / Variação</label>
-          <select id="variant" name="variant">
-            <option value="">Padrão do item</option>
-            ${allVariants
-              .map(
-                (v) =>
-                  `<option value="${escapeHtml(v)}" ${v === variantVal ? "selected" : ""}>${escapeHtml(v)}</option>`
-              )
-              .join("")}
-          </select>
-        </div>`
-      : "";
+  const couponFieldHtml = hasActiveCoupons
+    ? `<div class="form-row">
+        <label for="coupon_code">Cupom de desconto (opcional)</label>
+        <input id="coupon_code" name="coupon_code" type="text" maxlength="24" value="${escapeHtml(couponVal)}" placeholder="Ex.: NATAL10">
+      </div>`
+    : "";
 
   const deliveryNote =
     settings.deliveryFee > 0
@@ -977,7 +1265,7 @@ function renderOrderPage(token, session, catalog, settings, errorMsg = "", previ
 
       <h1>${session.label ? `Olá, ${escapeHtml(session.label)}` : "Fazer Encomenda"}</h1>
       <p class="lead-small">
-        Selecione o item e informe o endereço de entrega dentro do prazo. Este link se apaga automaticamente ao confirmar ou expirar.
+        Escolha a quantidade de um ou mais produtos e informe o endereço de entrega dentro do prazo.
       </p>
 
       ${errorBanner}
@@ -986,19 +1274,13 @@ function renderOrderPage(token, session, catalog, settings, errorMsg = "", previ
         <input type="hidden" name="csrf" value="${escapeHtml(session.csrf)}">
 
         <fieldset class="field-group">
-          <legend>Escolha o produto</legend>
+          <legend>Escolha seus produtos (pode combinar vários itens)</legend>
           <div class="product-grid">
             ${optionsHtml}
           </div>
         </fieldset>
 
-        <div class="inline-pair">
-          ${variantSelectHtml}
-          <div class="form-row">
-            <label for="quantity">Quantidade</label>
-            <input id="quantity" name="quantity" type="number" min="1" max="20" value="${escapeHtml(quantityVal)}" required>
-          </div>
-        </div>
+        ${couponFieldHtml}
 
         <div class="form-row">
           <label for="delivery_address">Endereço completo de entrega</label>
@@ -1026,6 +1308,16 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
     ? "Enviar pedido no WhatsApp"
     : "Enviar pedido no WhatsApp (escolher contato)";
 
+  const itemRowsHtml = (order.items || [])
+    .map(
+      (it) => `
+      <div>
+        <dt>${escapeHtml(it.name)}${it.variant ? ` (${escapeHtml(it.variant)})` : ""}</dt>
+        <dd>${escapeHtml(it.quantity)} × ${escapeHtml(it.unitPriceFormatted)} = ${escapeHtml(it.lineTotalFormatted)}</dd>
+      </div>`
+    )
+    .join("");
+
   return renderLayout(
     "Encomenda Confirmada",
     `<section class="panel panel-narrow status-card">
@@ -1041,14 +1333,12 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
             <dt>Código</dt>
             <dd><code>${escapeHtml(order.code)}</code></dd>
           </div>
-          <div>
-            <dt>Item</dt>
-            <dd>${escapeHtml(order.itemName)}${order.variant ? ` (${escapeHtml(order.variant)})` : ""}</dd>
-          </div>
-          <div>
-            <dt>Quantidade</dt>
-            <dd>${escapeHtml(order.quantity)} × ${escapeHtml(order.itemPrice)}</dd>
-          </div>
+          ${itemRowsHtml}
+          ${
+            order.discount > 0
+              ? `<div><dt>Cupom (${escapeHtml(order.couponCode)})</dt><dd>-${escapeHtml(order.discountFormatted)}</dd></div>`
+              : ""
+          }
           ${
             order.deliveryFee > 0
               ? `<div><dt>${escapeHtml(order.deliveryFeeLabel)}</dt><dd>${escapeHtml(order.deliveryFeeFormatted)}</dd></div>`
@@ -1179,6 +1469,7 @@ export function createAppServer(options = {}) {
   const keyFilePath = options.keyFilePath || DEFAULT_KEY_FILE;
   const catalogPath = options.catalogPath || CATALOG_PATH;
   const settingsPath = options.settingsPath || SETTINGS_PATH;
+  const couponsPath = options.couponsPath || COUPONS_PATH;
   const fixedPlainKey = options.adminKey || process.env.ADMIN_KEY || null;
   const publicUrlOverride = (options.publicUrl ?? ENV_PUBLIC_URL).trim().replace(/\/+$/, "");
   const overrideTtlMs = options.overrideTtlMs ? Number(options.overrideTtlMs) : null;
@@ -1186,6 +1477,7 @@ export function createAppServer(options = {}) {
 
   let catalogItems = loadCatalog(catalogPath);
   let appSettings = loadSettings(settingsPath);
+  let couponsList = loadCoupons(couponsPath);
 
   function persistCatalog() {
     try {
@@ -1201,6 +1493,18 @@ export function createAppServer(options = {}) {
     } catch {
       // Mantém em memória caso o ambiente seja somente leitura
     }
+  }
+
+  function persistCoupons() {
+    try {
+      saveCouponsFile(couponsList, couponsPath);
+    } catch {
+      // Mantém em memória caso o ambiente seja somente leitura
+    }
+  }
+
+  function hasAnyAvailableCoupon() {
+    return couponsList.some((c) => !c.maxUses || (c.usedCount || 0) < c.maxUses);
   }
 
   const activeLinks = new Map();
@@ -1295,7 +1599,7 @@ export function createAppServer(options = {}) {
     return session;
   }
 
-  function saveOrderInRam(item, variant, quantity, deliveryAddress, notes, linkLabel) {
+  function saveOrderInRam(orderItems, couponRecord, deliveryAddress, notes, linkLabel) {
     purgeAllExpired();
     if (storedOrders.size >= MAX_STORED_ORDERS) {
       const oldestKey = storedOrders.keys().next().value;
@@ -1303,9 +1607,24 @@ export function createAppServer(options = {}) {
     }
 
     const settings = appSettings;
-    const unitPrice = parsePriceNumber(item);
+    const subtotal = Math.round(orderItems.reduce((acc, it) => acc + it.lineTotal, 0) * 100) / 100;
+    let discount = 0;
+    let couponCode = "";
+
+    if (couponRecord) {
+      couponCode = couponRecord.code;
+      if (couponRecord.type === "fixed") {
+        discount = Math.min(subtotal, Number(couponRecord.value || 0));
+      } else {
+        discount = (subtotal * Number(couponRecord.value || 0)) / 100;
+      }
+      discount = Math.round(Math.max(0, discount) * 100) / 100;
+      couponRecord.usedCount = (couponRecord.usedCount || 0) + 1;
+      persistCoupons();
+    }
+
     const deliveryFee = Number(settings.deliveryFee || 0);
-    const total = unitPrice * quantity + deliveryFee;
+    const total = Math.round(Math.max(0, subtotal - discount + deliveryFee) * 100) / 100;
 
     const code = `PED-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
     const now = Date.now();
@@ -1315,15 +1634,23 @@ export function createAppServer(options = {}) {
     const timer = setTimeout(() => storedOrders.delete(code), orderTtlMs);
     if (typeof timer.unref === "function") timer.unref();
 
+    const first = orderItems[0] || { id: "", name: "", unitPriceFormatted: "R$ 0,00", variant: "", quantity: 0 };
+
     const order = {
       code,
       status: ORDER_STATUSES[0],
       linkLabel,
-      itemId: item.id,
-      itemName: item.name,
-      itemPrice: item.price,
-      variant,
-      quantity,
+      items: orderItems,
+      itemId: first.id,
+      itemName: first.name,
+      itemPrice: first.unitPriceFormatted,
+      variant: first.variant,
+      quantity: first.quantity,
+      subtotal,
+      subtotalFormatted: formatBrl(subtotal),
+      couponCode,
+      discount,
+      discountFormatted: formatBrl(discount),
       deliveryFee,
       deliveryFeeLabel: settings.deliveryFeeLabel || "Taxa de entrega",
       deliveryFeeFormatted: formatBrl(deliveryFee),
@@ -1394,7 +1721,13 @@ export function createAppServer(options = {}) {
         if (method === "GET") {
           session.views = (session.views || 0) + 1;
         }
-        sendHtml(res, 200, renderOrderPage(token, session, catalogItems, appSettings), method, respHeaders);
+        sendHtml(
+          res,
+          200,
+          renderOrderPage(token, session, catalogItems, appSettings, hasAnyAvailableCoupon()),
+          method,
+          respHeaders
+        );
         return;
       }
 
@@ -1406,7 +1739,14 @@ export function createAppServer(options = {}) {
           sendHtml(
             res,
             413,
-            renderOrderPage(token, session, catalogItems, appSettings, "Dados enviados excedem o tamanho permitido."),
+            renderOrderPage(
+              token,
+              session,
+              catalogItems,
+              appSettings,
+              hasAnyAvailableCoupon(),
+              "Dados enviados excedem o tamanho permitido."
+            ),
             "GET",
             respHeaders
           );
@@ -1424,31 +1764,130 @@ export function createAppServer(options = {}) {
           sendHtml(
             res,
             403,
-            renderOrderPage(token, freshSession, catalogItems, appSettings, "Token de verificação inválido. Recarregue a página."),
+            renderOrderPage(
+              token,
+              freshSession,
+              catalogItems,
+              appSettings,
+              hasAnyAvailableCoupon(),
+              "Token de verificação inválido. Recarregue a página."
+            ),
             "GET",
             respHeaders
           );
           return;
         }
 
-        const productId = (params.get("product_id") || "").trim();
-        const variant = (params.get("variant") || "").trim().slice(0, 40);
-        const quantityRaw = (params.get("quantity") || "").trim();
-        const quantity = Number.parseInt(quantityRaw, 10);
         const deliveryAddress = (params.get("delivery_address") || "").trim();
         const notes = (params.get("notes") || "").trim().slice(0, 200);
-        const previous = { productId, variant, quantity: quantityRaw, deliveryAddress, notes };
+        const couponInput = normalizeCouponCode(params.get("coupon_code") || "");
 
-        const selectedItem = catalogItems.find((item) => item.id === productId);
-        if (!selectedItem || !Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
+        const quantities = {};
+        const variants = {};
+        const selectedOrderItems = [];
+
+        // Suporte a múltiplos itens (qty_<id> + var_<id>)
+        for (const item of catalogItems) {
+          const qtyRaw = params.get(`qty_${item.id}`);
+          if (qtyRaw !== null) {
+            const qty = Number.parseInt(qtyRaw, 10);
+            quantities[item.id] = qtyRaw;
+            const vRaw = (params.get(`var_${item.id}`) || "").trim().slice(0, 40);
+            variants[item.id] = vRaw;
+            if (Number.isInteger(qty) && qty >= 1 && qty <= 20) {
+              const unitPrice = parsePriceNumber(item);
+              const chosenVar =
+                vRaw && Array.isArray(item.variants) && item.variants.includes(vRaw)
+                  ? vRaw
+                  : Array.isArray(item.variants) && item.variants.length > 0
+                    ? item.variants[0]
+                    : "";
+              const lineTotal = Math.round(unitPrice * qty * 100) / 100;
+              selectedOrderItems.push({
+                id: item.id,
+                name: item.name,
+                variant: chosenVar,
+                quantity: qty,
+                unitPrice,
+                unitPriceFormatted: item.price,
+                lineTotal,
+                lineTotalFormatted: formatBrl(lineTotal),
+              });
+            }
+          }
+        }
+
+        // Compatibilidade com formato antigo de item único (product_id + quantity)
+        if (selectedOrderItems.length === 0 && params.get("product_id")) {
+          const productId = (params.get("product_id") || "").trim();
+          const qty = Number.parseInt(params.get("quantity") || "0", 10);
+          const vRaw = (params.get("variant") || "").trim().slice(0, 40);
+          const item = catalogItems.find((i) => i.id === productId);
+          if (item && Number.isInteger(qty) && qty >= 1 && qty <= 20) {
+            const unitPrice = parsePriceNumber(item);
+            const chosenVar =
+              vRaw && Array.isArray(item.variants) && item.variants.includes(vRaw)
+                ? vRaw
+                : Array.isArray(item.variants) && item.variants.length > 0
+                  ? item.variants[0]
+                  : "";
+            const lineTotal = Math.round(unitPrice * qty * 100) / 100;
+            selectedOrderItems.push({
+              id: item.id,
+              name: item.name,
+              variant: chosenVar,
+              quantity: qty,
+              unitPrice,
+              unitPriceFormatted: item.price,
+              lineTotal,
+              lineTotalFormatted: formatBrl(lineTotal),
+            });
+          }
+        }
+
+        const previous = { quantities, variants, deliveryAddress, notes, couponCode: couponInput };
+
+        if (selectedOrderItems.length === 0) {
           sendHtml(
             res,
             400,
-            renderOrderPage(token, freshSession, catalogItems, appSettings, "Selecione um item válido e quantidade entre 1 e 20.", previous),
+            renderOrderPage(
+              token,
+              freshSession,
+              catalogItems,
+              appSettings,
+              hasAnyAvailableCoupon(),
+              "Escolha a quantidade (pelo menos 1) de um ou mais produtos.",
+              previous
+            ),
             "GET",
             respHeaders
           );
           return;
+        }
+
+        let matchedCoupon = null;
+        if (couponInput) {
+          const found = couponsList.find((c) => c.code === couponInput);
+          if (!found || (found.maxUses > 0 && (found.usedCount || 0) >= found.maxUses)) {
+            sendHtml(
+              res,
+              400,
+              renderOrderPage(
+                token,
+                freshSession,
+                catalogItems,
+                appSettings,
+                hasAnyAvailableCoupon(),
+                `Cupom "${couponInput}" inválido ou esgotado.`,
+                previous
+              ),
+              "GET",
+              respHeaders
+            );
+            return;
+          }
+          matchedCoupon = found;
         }
 
         if (deliveryAddress.length < 5 || deliveryAddress.length > 300) {
@@ -1460,6 +1899,7 @@ export function createAppServer(options = {}) {
               freshSession,
               catalogItems,
               appSettings,
+              hasAnyAvailableCoupon(),
               "Informe um endereço de entrega válido (entre 5 e 300 caracteres).",
               previous
             ),
@@ -1469,17 +1909,10 @@ export function createAppServer(options = {}) {
           return;
         }
 
-        const chosenVariant =
-          variant && Array.isArray(selectedItem.variants) && selectedItem.variants.includes(variant)
-            ? variant
-            : Array.isArray(selectedItem.variants) && selectedItem.variants.length > 0
-              ? selectedItem.variants[0]
-              : "";
-
         const linkLabel = freshSession.label;
         deleteLink(token);
 
-        const order = saveOrderInRam(selectedItem, chosenVariant, quantity, deliveryAddress, notes, linkLabel);
+        const order = saveOrderInRam(selectedOrderItems, matchedCoupon, deliveryAddress, notes, linkLabel);
         sendHtml(res, 200, renderOrderConfirmedPage(order, appSettings), "GET", respHeaders);
         return;
       }
@@ -1552,12 +1985,9 @@ export function createAppServer(options = {}) {
       }
     }
 
-    // Painel autenticado do Admin (páginas separadas, sem limite de tempo):
-    // GET:  /admin/<token> (Links), /encomendas, /produtos, /config
-    // POST: /gerar-link, /revogar-link, /status-pedido, /apagar-pedido, /limpar-pedidos,
-    //       /adicionar-produto, /editar-produto, /remover-produto, /salvar-config, /sair
+    // Painel autenticado do Admin (5 páginas separadas, sem limite de tempo)
     const adminMatch =
-      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|produtos|config|gerar-link|revogar-link|status-pedido|apagar-pedido|limpar-pedidos|adicionar-produto|editar-produto|remover-produto|salvar-config|sair))?$/.exec(
+      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|produtos|cupons|config|exportar-pedidos|exportar-catalogo|gerar-link|revogar-link|status-pedido|apagar-pedido|limpar-pedidos|adicionar-produto|editar-produto|remover-produto|importar-catalogo|adicionar-cupom|remover-cupom|salvar-config|sair))?$/.exec(
         pathname
       );
     if (adminMatch) {
@@ -1569,7 +1999,33 @@ export function createAppServer(options = {}) {
         return;
       }
 
-      const pageSegments = new Set(["", "links", "encomendas", "produtos", "config"]);
+      if (segment === "exportar-pedidos" && (method === "GET" || method === "HEAD")) {
+        purgeAllExpired();
+        const reportText = buildOrdersTxtReport([...storedOrders.values()].reverse());
+        const body = Buffer.from(reportText, "utf8");
+        res.writeHead(200, {
+          ...respHeaders,
+          "Content-Type": "text/plain; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="encomendas-app-natal.txt"',
+          "Content-Length": String(body.length),
+        });
+        res.end(method === "HEAD" ? undefined : body);
+        return;
+      }
+
+      if (segment === "exportar-catalogo" && (method === "GET" || method === "HEAD")) {
+        const body = Buffer.from(JSON.stringify(catalogItems, null, 2) + "\n", "utf8");
+        res.writeHead(200, {
+          ...respHeaders,
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="catalog-backup.json"',
+          "Content-Length": String(body.length),
+        });
+        res.end(method === "HEAD" ? undefined : body);
+        return;
+      }
+
+      const pageSegments = new Set(["", "links", "encomendas", "produtos", "cupons", "config"]);
       if (pageSegments.has(segment) && (method === "GET" || method === "HEAD")) {
         purgeAllExpired();
         const linksList = [...activeLinks.values()].reverse();
@@ -1585,10 +2041,21 @@ export function createAppServer(options = {}) {
           const queryParams = queryIdx >= 0 ? new URLSearchParams((req.url || "").slice(queryIdx + 1)) : null;
           const rawStatusFilter = queryParams ? (queryParams.get("status") || "").trim() : "";
           const statusFilter = ORDER_STATUSES.includes(rawStatusFilter) ? rawStatusFilter : "";
+          const searchQuery = queryParams ? (queryParams.get("q") || "").trim().slice(0, 80) : "";
           sendHtml(
             res,
             200,
-            renderAdminOrdersPage(adminToken, adminSession, linksList, ordersList, catalogItems, flash, statusFilter),
+            renderAdminOrdersPage(
+              adminToken,
+              adminSession,
+              linksList,
+              ordersList,
+              catalogItems,
+              couponsList,
+              flash,
+              statusFilter,
+              searchQuery
+            ),
             method,
             respHeaders
           );
@@ -1599,7 +2066,18 @@ export function createAppServer(options = {}) {
           sendHtml(
             res,
             200,
-            renderAdminProductsPage(adminToken, adminSession, linksList, ordersList, catalogItems, flash),
+            renderAdminProductsPage(adminToken, adminSession, linksList, ordersList, catalogItems, couponsList, flash),
+            method,
+            respHeaders
+          );
+          return;
+        }
+
+        if (segment === "cupons") {
+          sendHtml(
+            res,
+            200,
+            renderAdminCouponsPage(adminToken, adminSession, linksList, ordersList, catalogItems, couponsList, flash),
             method,
             respHeaders
           );
@@ -1610,7 +2088,7 @@ export function createAppServer(options = {}) {
           sendHtml(
             res,
             200,
-            renderAdminConfigPage(adminToken, adminSession, linksList, ordersList, catalogItems, appSettings, flash),
+            renderAdminConfigPage(adminToken, adminSession, linksList, ordersList, catalogItems, couponsList, appSettings, flash),
             method,
             respHeaders
           );
@@ -1626,6 +2104,7 @@ export function createAppServer(options = {}) {
             linksList,
             ordersList,
             catalogItems,
+            couponsList,
             appSettings,
             publicOrigin,
             lastToken,
@@ -1776,6 +2255,86 @@ export function createAppServer(options = {}) {
             adminSession.flash = { type: "ok", message: "Produto removido do catálogo." };
           }
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/produtos` });
+          res.end();
+          return;
+        }
+
+        if (action === "importar-catalogo") {
+          const rawJson = (params.get("catalog_json") || "").trim();
+          try {
+            const parsed = JSON.parse(rawJson);
+            if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > 100) {
+              throw new Error("INVALID_ARRAY");
+            }
+            const sanitized = parsed
+              .map((entry) => {
+                const name = String(entry?.name || "").trim().slice(0, 80);
+                const priceValue =
+                  typeof entry?.priceValue === "number" && Number.isFinite(entry.priceValue)
+                    ? Math.round(Math.max(0, entry.priceValue) * 100) / 100
+                    : parseMoneyInput(entry?.price);
+                if (name.length < 2 || Number.isNaN(priceValue)) return null;
+                const idRaw = String(entry?.id || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32);
+                const variants = Array.isArray(entry?.variants)
+                  ? parseVariantsInput(entry.variants.join(","))
+                  : [];
+                return {
+                  id: idRaw || `item-${crypto.randomBytes(4).toString("hex")}`,
+                  name,
+                  description: String(entry?.description || "").trim().slice(0, 180),
+                  priceValue,
+                  price: formatBrl(priceValue),
+                  variants,
+                };
+              })
+              .filter(Boolean);
+            if (sanitized.length === 0) throw new Error("EMPTY");
+            catalogItems = sanitized;
+            persistCatalog();
+            adminSession.flash = { type: "ok", message: `Catálogo restaurado com ${sanitized.length} produto(s).` };
+          } catch {
+            adminSession.flash = { type: "error", message: "JSON inválido. Cole um backup válido de catálogo." };
+          }
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/produtos` });
+          res.end();
+          return;
+        }
+
+        if (action === "adicionar-cupom") {
+          const code = normalizeCouponCode(params.get("code") || "");
+          const type = params.get("type") === "fixed" ? "fixed" : "percent";
+          const value = parseMoneyInput(params.get("value"));
+          const maxUsesRaw = Number.parseInt(params.get("max_uses") || "0", 10);
+          const maxUses = Number.isInteger(maxUsesRaw) && maxUsesRaw >= 0 && maxUsesRaw <= 10000 ? maxUsesRaw : 0;
+
+          if (code.length < 2 || Number.isNaN(value) || value <= 0 || (type === "percent" && value > 100)) {
+            adminSession.flash = {
+              type: "error",
+              message: "Informe código válido e valor maior que 0 (porcentagem até 100%).",
+            };
+          } else if (couponsList.some((c) => c.code === code)) {
+            adminSession.flash = { type: "error", message: `O cupom "${code}" já existe.` };
+          } else if (couponsList.length >= 100) {
+            adminSession.flash = { type: "error", message: "Limite máximo de 100 cupons atingido." };
+          } else {
+            couponsList = [...couponsList, { code, type, value, maxUses, usedCount: 0 }];
+            persistCoupons();
+            adminSession.flash = { type: "ok", message: `Cupom "${code}" criado com sucesso.` };
+          }
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/cupons` });
+          res.end();
+          return;
+        }
+
+        if (action === "remover-cupom") {
+          const code = normalizeCouponCode(params.get("coupon_code") || "");
+          const before = couponsList.length;
+          couponsList = couponsList.filter((c) => c.code !== code);
+          if (couponsList.length < before) {
+            persistCoupons();
+            adminSession.flash = { type: "ok", message: `Cupom "${code}" removido.` };
+          }
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/cupons` });
           res.end();
           return;
         }
