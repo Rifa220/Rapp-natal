@@ -30,6 +30,11 @@ const ENV_PUBLIC_URL = (process.env.PUBLIC_URL || "").trim().replace(/\/+$/, "")
 const DEFAULT_TTL_MINUTES = 2;
 const ALLOWED_TTL_MINUTES = new Set([1, 2, 5, 10, 15, 30]);
 const ORDER_STATUSES = ["Novo", "Em preparo", "Saiu para entrega", "Concluído"];
+const PAYMENT_METHODS = {
+  pix: "Pix",
+  card: "Cartão na entrega",
+  cash: "Dinheiro na entrega",
+};
 const ORDER_TTL_MS = Number(process.env.ORDER_TTL_MS || 24 * 60 * 60 * 1000);
 const CHAT_DEFAULT_TTL_MINUTES = 60;
 const MAX_ACTIVE_LINKS = 500;
@@ -83,6 +88,12 @@ function loadSettings(settingsPath = SETTINGS_PATH) {
     deliveryFee: 0,
     deliveryFeeLabel: "Taxa de entrega",
     whatsappNumber: "",
+    pixKey: "",
+    pixMerchantName: "APP NATAL",
+    pixMerchantCity: "SAO PAULO",
+    acceptPix: true,
+    acceptCardOnDelivery: true,
+    acceptCashOnDelivery: true,
     defaultInviteTemplate:
       "Olá, {nome}!\n\nSeu link exclusivo para fazer a encomenda já está disponível:\n{link}\n\nEste convite é pessoal, de uso único e válido por {tempo}.",
   };
@@ -92,6 +103,82 @@ function loadSettings(settingsPath = SETTINGS_PATH) {
   } catch {
     return defaults;
   }
+}
+
+export function crc16Ccitt(str) {
+  let crc = 0xffff;
+  const bytes = Buffer.from(str, "utf8");
+  for (const byte of bytes) {
+    crc ^= byte << 8;
+    for (let i = 0; i < 8; i++) {
+      if (crc & 0x8000) {
+        crc = ((crc << 1) ^ 0x1021) & 0xffff;
+      } else {
+        crc = (crc << 1) & 0xffff;
+      }
+    }
+  }
+  return crc.toString(16).toUpperCase().padStart(4, "0");
+}
+
+function formatTlv(id, value) {
+  const str = String(value);
+  const len = String(Buffer.byteLength(str, "utf8")).padStart(2, "0");
+  return `${id}${len}${str}`;
+}
+
+function sanitizePixAscii(raw, maxLen, fallback) {
+  const clean = String(raw || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^A-Za-z0-9 ]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toUpperCase()
+    .slice(0, maxLen);
+  return clean || fallback;
+}
+
+export function buildPixBrCode({ pixKey, merchantName, merchantCity, amount, txid }) {
+  const key = String(pixKey || "").trim().slice(0, 77);
+  if (!key) return "";
+
+  const name = sanitizePixAscii(merchantName, 25, "APP NATAL");
+  const city = sanitizePixAscii(merchantCity, 15, "SAO PAULO");
+  const cleanTxid =
+    String(txid || "")
+      .replace(/[^A-Za-z0-9]/g, "")
+      .slice(0, 25) || "***";
+
+  const merchantAccountInfo = formatTlv("00", "br.gov.bcb.pix") + formatTlv("01", key);
+  const additionalData = formatTlv("05", cleanTxid);
+
+  let payload =
+    formatTlv("00", "01") +
+    formatTlv("26", merchantAccountInfo) +
+    formatTlv("52", "0000") +
+    formatTlv("53", "986");
+
+  if (typeof amount === "number" && Number.isFinite(amount) && amount > 0) {
+    payload += formatTlv("54", amount.toFixed(2));
+  }
+
+  payload +=
+    formatTlv("58", "BR") +
+    formatTlv("59", name) +
+    formatTlv("60", city) +
+    formatTlv("62", additionalData) +
+    "6304";
+
+  return payload + crc16Ccitt(payload);
+}
+
+function getEnabledPaymentMethods(settings) {
+  const list = [];
+  if (settings.acceptPix !== false) list.push("pix");
+  if (settings.acceptCardOnDelivery !== false) list.push("card");
+  if (settings.acceptCashOnDelivery !== false) list.push("cash");
+  return list.length > 0 ? list : ["pix"];
 }
 
 function sanitizePhoneDigits(raw) {
@@ -435,6 +522,7 @@ function buildOrderWhatsAppMessage(order) {
       ? `${order.deliveryFeeLabel}: ${order.deliveryFeeFormatted}`
       : null,
     `*Total: ${order.totalFormatted}*`,
+    `Pagamento: ${order.paymentMethodLabel || "Pix"}${order.cashChangeFor ? ` (troco para ${order.cashChangeFor})` : ""} — ${order.paymentStatus || "Pendente"}`,
     `Endereço de entrega: ${order.deliveryAddress}`,
     order.notes ? `Observações: ${order.notes}` : null,
   ].filter(Boolean);
@@ -443,6 +531,9 @@ function buildOrderWhatsAppMessage(order) {
 
 function buildOrdersTxtReport(ordersList) {
   const totalRevenue = ordersList.reduce((acc, o) => acc + Number(o.total || 0), 0);
+  const paidRevenue = ordersList
+    .filter((o) => o.paymentStatus === "Pago")
+    .reduce((acc, o) => acc + Number(o.total || 0), 0);
   const totalDiscount = ordersList.reduce((acc, o) => acc + Number(o.discount || 0), 0);
   const generatedUtc = new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC";
 
@@ -453,6 +544,7 @@ function buildOrdersTxtReport(ordersList) {
     `Total de encomendas: ${ordersList.length}`,
     `Descontos aplicados: ${formatBrl(totalDiscount)}`,
     `Faturamento total: ${formatBrl(totalRevenue)}`,
+    `Já recebido (Pago): ${formatBrl(paidRevenue)}`,
     "========================================",
     "",
   ];
@@ -463,14 +555,14 @@ function buildOrdersTxtReport(ordersList) {
   }
 
   for (const order of ordersList) {
-    lines.push(`[${order.code}] (${order.status}) — ${order.createdUtc}`);
+    lines.push(`[${order.code}] (${order.status} · Pgto: ${order.paymentStatus || "Pendente"}) — ${order.createdUtc}`);
     if (order.linkLabel) lines.push(`Cliente: ${order.linkLabel}`);
     for (const it of order.items || []) {
       lines.push(`  - ${it.name}${it.variant ? ` (${it.variant})` : ""} × ${it.quantity} = ${it.lineTotalFormatted}`);
     }
     if (order.discount > 0) lines.push(`  Cupom ${order.couponCode}: -${order.discountFormatted}`);
     if (order.deliveryFee > 0) lines.push(`  ${order.deliveryFeeLabel}: ${order.deliveryFeeFormatted}`);
-    lines.push(`  TOTAL: ${order.totalFormatted}`);
+    lines.push(`  TOTAL: ${order.totalFormatted} (${order.paymentMethodLabel || "Pix"}${order.cashChangeFor ? `, troco p/ ${order.cashChangeFor}` : ""})`);
     lines.push(`  Endereço: ${order.deliveryAddress}`);
     if (order.notes) lines.push(`  Obs.: ${order.notes}`);
     lines.push("----------------------------------------");
@@ -1059,6 +1151,9 @@ function renderAdminOrdersPage(
   const basePath = `/admin/${adminToken}`;
   const ordersHref = `${basePath}/encomendas`;
   const totalRevenue = ordersList.reduce((acc, o) => acc + Number(o.total || 0), 0);
+  const paidRevenue = ordersList
+    .filter((o) => o.paymentStatus === "Pago")
+    .reduce((acc, o) => acc + Number(o.total || 0), 0);
   const newCount = ordersList.filter((o) => o.status === "Novo").length;
   const qNorm = searchQuery.toLowerCase();
 
@@ -1146,12 +1241,19 @@ function renderAdminOrdersPage(
             const orderMsg = buildOrderWhatsAppMessage(order);
             const orderWaUrl = buildWhatsAppUrl(orderMsg);
             const itemsSummary = formatOrderItemsInline(order);
+            const isPaid = order.paymentStatus === "Pago";
+            const payBadge = isPaid
+              ? `<span class="badge">Pago</span>`
+              : `<span class="badge badge-amber">Pgto Pendente</span>`;
+            const nextPayStatus = isPaid ? "Pendente" : "Pago";
+            const nextPayLabel = isPaid ? "Marcar Pendente" : "Marcar como Pago";
             return `
         <article class="item-card">
           <div class="item-card-head">
             <div class="section-heading">
               <code>${escapeHtml(order.code)}</code>
               <span class="badge ${statusBadgeClass(order.status)}">${escapeHtml(order.status)}</span>
+              ${payBadge}
               ${order.linkLabel ? `<span class="badge badge-neutral">${escapeHtml(order.linkLabel)}</span>` : ""}
               ${order.couponCode ? `<span class="badge badge-blue">Cupom ${escapeHtml(order.couponCode)}</span>` : ""}
             </div>
@@ -1170,6 +1272,10 @@ function renderAdminOrdersPage(
             <div>
               <dt>Total</dt>
               <dd class="price">${escapeHtml(order.totalFormatted)}${order.deliveryFee > 0 ? ` (entrega ${escapeHtml(order.deliveryFeeFormatted)})` : ""}</dd>
+            </div>
+            <div>
+              <dt>Pagamento</dt>
+              <dd>${escapeHtml(order.paymentMethodLabel || "Pix")}${order.cashChangeFor ? ` (troco p/ ${escapeHtml(order.cashChangeFor)})` : ""}</dd>
             </div>
             <div>
               <dt>Entrega</dt>
@@ -1197,7 +1303,13 @@ function renderAdminOrdersPage(
               <button class="button sm" type="submit">Atualizar status</button>
             </form>
             <div class="card-actions-inline">
-              ${order.chatToken ? `<a class="button sm primary" href="${escapeHtml(basePath)}/chat/${escapeHtml(order.chatToken)}">Abrir Chat</a>` : ""}
+              <form method="POST" action="${escapeHtml(basePath)}/pagamento-pedido">
+                <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+                <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
+                <input type="hidden" name="payment_status" value="${nextPayStatus}">
+                <button class="button sm ${isPaid ? "" : "primary"}" type="submit">${nextPayLabel}</button>
+              </form>
+              ${order.chatToken ? `<a class="button sm" href="${escapeHtml(basePath)}/chat/${escapeHtml(order.chatToken)}">Abrir Chat</a>` : ""}
               <a class="button sm" href="${escapeHtml(orderWaUrl)}" target="_blank" rel="noreferrer noopener">WhatsApp</a>
               <form method="POST" action="${escapeHtml(basePath)}/apagar-pedido">
                 <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
@@ -1224,7 +1336,7 @@ function renderAdminOrdersPage(
     </div>`;
 
   const body = `
-    <section class="stats-grid" aria-label="Resumo das encomendas">
+    <section class="stats-grid stats-grid-4" aria-label="Resumo das encomendas">
       <div class="stat-card">
         <span class="stat-label">Total de encomendas</span>
         <span class="stat-value" data-stat="orders">${ordersList.length}</span>
@@ -1234,8 +1346,12 @@ function renderAdminOrdersPage(
         <span class="stat-value accent" data-stat="newOrders">${newCount}</span>
       </div>
       <div class="stat-card">
-        <span class="stat-label">Faturamento em RAM</span>
-        <span class="stat-value accent" data-stat="revenue">${escapeHtml(formatBrl(totalRevenue))}</span>
+        <span class="stat-label">Já recebido (Pago)</span>
+        <span class="stat-value accent" data-stat="paidRevenue">${escapeHtml(formatBrl(paidRevenue))}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Faturamento total</span>
+        <span class="stat-value" data-stat="revenue">${escapeHtml(formatBrl(totalRevenue))}</span>
       </div>
     </section>
     <div id="live-new-orders-banner" class="live-banner" hidden>
@@ -1524,6 +1640,49 @@ function renderAdminConfigPage(
             <input id="cfg_fee" name="delivery_fee" type="text" maxlength="15" value="${escapeHtml(formatDecimalInput(settingsObj.deliveryFee))}" required>
           </div>
         </div>
+
+        <hr class="panel-divider">
+        <h2>Recebimento de Pagamentos (Pix e Entrega)</h2>
+        <p class="muted-small">
+          Preencha sua chave Pix para gerar automaticamente o código Copia e Cola com o valor exato de cada pedido.
+        </p>
+
+        <div class="form-row">
+          <label for="cfg_pix_key">Chave Pix (CPF, CNPJ, e-mail, telefone +55... ou chave aleatória)</label>
+          <input id="cfg_pix_key" name="pix_key" type="text" maxlength="77" value="${escapeHtml(settingsObj.pixKey || "")}" placeholder="Ex.: sua-chave-pix@email.com ou chave aleatória">
+        </div>
+
+        <div class="inline-pair">
+          <div class="form-row">
+            <label for="cfg_pix_name">Nome do recebedor no Pix (até 25 letras)</label>
+            <input id="cfg_pix_name" name="pix_merchant_name" type="text" maxlength="25" value="${escapeHtml(settingsObj.pixMerchantName || "APP NATAL")}">
+          </div>
+          <div class="form-row">
+            <label for="cfg_pix_city">Cidade no Pix (até 15 letras)</label>
+            <input id="cfg_pix_city" name="pix_merchant_city" type="text" maxlength="15" value="${escapeHtml(settingsObj.pixMerchantCity || "SAO PAULO")}">
+          </div>
+        </div>
+
+        <fieldset class="field-group">
+          <legend>Formas de pagamento aceitas no pedido</legend>
+          <div class="checkbox-row">
+            <label class="check-pill">
+              <input type="checkbox" name="accept_pix" value="1" ${settingsObj.acceptPix !== false ? "checked" : ""}>
+              <span>Pix</span>
+            </label>
+            <label class="check-pill">
+              <input type="checkbox" name="accept_card" value="1" ${settingsObj.acceptCardOnDelivery !== false ? "checked" : ""}>
+              <span>Cartão na entrega</span>
+            </label>
+            <label class="check-pill">
+              <input type="checkbox" name="accept_cash" value="1" ${settingsObj.acceptCashOnDelivery !== false ? "checked" : ""}>
+              <span>Dinheiro na entrega</span>
+            </label>
+          </div>
+        </fieldset>
+
+        <hr class="panel-divider">
+
         <div class="form-row">
           <label for="cfg_wa">WhatsApp padrão para receber pedidos (opcional — vazio = escolher contato)</label>
           <input id="cfg_wa" name="whatsapp_number" type="text" maxlength="20" value="${escapeHtml(settingsObj.whatsappNumber || "")}" placeholder="Deixe vazio para escolher o contato no WhatsApp">
@@ -1552,9 +1711,40 @@ function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, er
   const addressVal = previous.deliveryAddress || "";
   const notesVal = previous.notes || "";
   const couponVal = previous.couponCode || "";
+  const enabledPayments = getEnabledPaymentMethods(settings);
+  const selectedPayment =
+    previous.paymentMethod && enabledPayments.includes(previous.paymentMethod)
+      ? previous.paymentMethod
+      : enabledPayments[0];
+  const cashChangeVal = previous.cashChangeFor || "";
   const prevQtys = previous.quantities || {};
   const prevVars = previous.variants || {};
   const ttlClass = ALLOWED_TTL_MINUTES.has(session.ttlMinutes) ? `ttl-${session.ttlMinutes}m` : "ttl-2m";
+
+  const paymentOptionsHtml = enabledPayments
+    .map((key) => {
+      const descMap = {
+        pix: settings.pixKey ? "Código Copia e Cola gerado na hora" : "Combine a chave Pix no chat do pedido",
+        card: "Pague na maquininha ao receber",
+        cash: "Pague em espécie ao receber",
+      };
+      return `
+      <label class="payment-option">
+        <input type="radio" name="payment_method" value="${key}" ${key === selectedPayment ? "checked" : ""} required>
+        <span>
+          <strong>${escapeHtml(PAYMENT_METHODS[key])}</strong>
+          <span class="muted-small">${escapeHtml(descMap[key])}</span>
+        </span>
+      </label>`;
+    })
+    .join("");
+
+  const cashChangeFieldHtml = enabledPayments.includes("cash")
+    ? `<div class="form-row">
+        <label for="cash_change_for">Se for em dinheiro, precisa de troco para quanto? (opcional)</label>
+        <input id="cash_change_for" name="cash_change_for" type="text" maxlength="20" value="${escapeHtml(cashChangeVal)}" placeholder="Ex.: R$ 100,00 ou Não precisa">
+      </div>`
+    : "";
 
   const qtyOptions = Array.from({ length: 21 }, (_, n) => n);
 
@@ -1650,6 +1840,15 @@ function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, er
 
         ${couponFieldHtml}
 
+        <fieldset class="field-group">
+          <legend>Forma de pagamento</legend>
+          <div class="payment-grid">
+            ${paymentOptionsHtml}
+          </div>
+        </fieldset>
+
+        ${cashChangeFieldHtml}
+
         <div class="form-row">
           <label for="delivery_address">Endereço completo de entrega</label>
           <textarea id="delivery_address" name="delivery_address" rows="3" minlength="5" maxlength="300" required placeholder="Rua, número, complemento, bairro, cidade, estado e CEP...">${escapeHtml(addressVal)}</textarea>
@@ -1686,6 +1885,28 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
     )
     .join("");
 
+  let pixBlockHtml = "";
+  if (order.paymentMethod === "pix") {
+    if (order.pixBrCode) {
+      pixBlockHtml = `
+      <div class="pix-box">
+        <div class="pix-box-head">
+          <strong>Pague via Pix · ${escapeHtml(order.totalFormatted)}</strong>
+          <span class="badge">Copia e Cola</span>
+        </div>
+        <p class="muted-small">Copie o código abaixo, cole no app do seu banco (Pix → Copia e Cola) e envie o comprovante no chat do pedido.</p>
+        <pre class="invite-box" data-pix-code>${escapeHtml(order.pixBrCode)}</pre>
+        <button class="button sm primary full" type="button" data-copy-pix>Copiar código Pix</button>
+      </div>`;
+    } else {
+      pixBlockHtml = `
+      <div class="pix-box">
+        <strong>Pagamento via Pix · ${escapeHtml(order.totalFormatted)}</strong>
+        <p class="muted-small">Clique em <strong>Abrir chat do pedido</strong> abaixo para receber a chave Pix e enviar o comprovante.</p>
+      </div>`;
+    }
+  }
+
   return renderLayout(
     "Encomenda Confirmada",
     `<section class="panel panel-narrow status-card">
@@ -1717,6 +1938,10 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
             <dd class="price">${escapeHtml(order.totalFormatted)}</dd>
           </div>
           <div>
+            <dt>Pagamento</dt>
+            <dd>${escapeHtml(order.paymentMethodLabel || "Pix")}${order.cashChangeFor ? ` (troco p/ ${escapeHtml(order.cashChangeFor)})` : ""}</dd>
+          </div>
+          <div>
             <dt>Entrega</dt>
             <dd>${escapeHtml(order.deliveryAddress)}</dd>
           </div>
@@ -1727,13 +1952,18 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
           }
         </dl>
 
+        ${pixBlockHtml}
+
         <div class="receipt-actions">
-          ${order.chatToken ? `<a class="button primary full" href="/chat/${escapeHtml(order.chatToken)}">Abrir chat do pedido (no app)</a>` : ""}
+          ${order.chatToken ? `<a class="button primary full" href="/chat/${escapeHtml(order.chatToken)}">Abrir chat do pedido (enviar comprovante)</a>` : ""}
           <a class="button full" href="${escapeHtml(waUrl)}" target="_blank" rel="noreferrer noopener">${waLabel}</a>
         </div>
       </div>
     </section>`,
-    { centered: true }
+    {
+      centered: true,
+      liveConfig: order.pixBrCode ? { "live-mode": "receipt" } : null,
+    }
   );
 }
 
@@ -2155,7 +2385,7 @@ export function createAppServer(options = {}) {
     return session;
   }
 
-  function saveOrderInRam(orderItems, couponRecord, deliveryAddress, notes, linkLabel) {
+  function saveOrderInRam(orderItems, couponRecord, paymentMethod, cashChangeFor, deliveryAddress, notes, linkLabel) {
     purgeAllExpired();
     if (storedOrders.size >= MAX_STORED_ORDERS) {
       const oldestKey = storedOrders.keys().next().value;
@@ -2191,17 +2421,33 @@ export function createAppServer(options = {}) {
     if (typeof timer.unref === "function") timer.unref();
 
     const first = orderItems[0] || { id: "", name: "", unitPriceFormatted: "R$ 0,00", variant: "", quantity: 0 };
+    const paymentMethodLabel = PAYMENT_METHODS[paymentMethod] || PAYMENT_METHODS.pix;
+    const pixBrCode =
+      paymentMethod === "pix" && settings.pixKey
+        ? buildPixBrCode({
+            pixKey: settings.pixKey,
+            merchantName: settings.pixMerchantName,
+            merchantCity: settings.pixMerchantCity,
+            amount: total,
+            txid: code,
+          })
+        : "";
 
     const chatRoom = createChatRoom({
       clientName: linkLabel,
       orderCode: code,
       ttlMinutes: 1440,
-      systemMessage: `Encomenda ${code} confirmada — ${formatOrderItemsInline({ items: orderItems })} · Total: ${formatBrl(total)}`,
+      systemMessage: `Encomenda ${code} confirmada — ${formatOrderItemsInline({ items: orderItems })} · Total: ${formatBrl(total)} (${paymentMethodLabel})`,
     });
 
     const order = {
       code,
       status: ORDER_STATUSES[0],
+      paymentStatus: "Pendente",
+      paymentMethod,
+      paymentMethodLabel,
+      cashChangeFor: paymentMethod === "cash" ? String(cashChangeFor || "").trim().slice(0, 20) : "",
+      pixBrCode,
       chatToken: chatRoom.token,
       linkLabel,
       items: orderItems,
@@ -2490,6 +2736,10 @@ export function createAppServer(options = {}) {
         const deliveryAddress = (params.get("delivery_address") || "").trim();
         const notes = (params.get("notes") || "").trim().slice(0, 200);
         const couponInput = normalizeCouponCode(params.get("coupon_code") || "");
+        const enabledPayments = getEnabledPaymentMethods(appSettings);
+        const rawPayment = (params.get("payment_method") || "").trim();
+        const paymentMethod = enabledPayments.includes(rawPayment) ? rawPayment : enabledPayments[0];
+        const cashChangeFor = (params.get("cash_change_for") || "").trim().slice(0, 20);
 
         const quantities = {};
         const variants = {};
@@ -2554,7 +2804,7 @@ export function createAppServer(options = {}) {
           }
         }
 
-        const previous = { quantities, variants, deliveryAddress, notes, couponCode: couponInput };
+        const previous = { quantities, variants, deliveryAddress, notes, couponCode: couponInput, paymentMethod, cashChangeFor };
 
         if (selectedOrderItems.length === 0) {
           sendHtml(
@@ -2621,7 +2871,15 @@ export function createAppServer(options = {}) {
         const linkLabel = freshSession.label;
         deleteLink(token);
 
-        const order = saveOrderInRam(selectedOrderItems, matchedCoupon, deliveryAddress, notes, linkLabel);
+        const order = saveOrderInRam(
+          selectedOrderItems,
+          matchedCoupon,
+          paymentMethod,
+          cashChangeFor,
+          deliveryAddress,
+          notes,
+          linkLabel
+        );
         sendHtml(res, 200, renderOrderConfirmedPage(order, appSettings), "GET", respHeaders);
         return;
       }
@@ -2732,6 +2990,9 @@ export function createAppServer(options = {}) {
 
       const ordersList = [...storedOrders.values()].reverse();
       const totalRevenue = ordersList.reduce((acc, o) => acc + Number(o.total || 0), 0);
+      const paidRevenue = ordersList
+        .filter((o) => o.paymentStatus === "Pago")
+        .reduce((acc, o) => acc + Number(o.total || 0), 0);
       const newOrders = ordersList.filter((o) => o.status === "Novo").length;
       const publicOrigin = getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride);
 
@@ -2742,6 +3003,7 @@ export function createAppServer(options = {}) {
           orders: ordersList.length,
           newOrders,
           revenue: formatBrl(totalRevenue),
+          paidRevenue: formatBrl(paidRevenue),
         },
       };
 
@@ -2779,7 +3041,7 @@ export function createAppServer(options = {}) {
 
     // Painel autenticado do Admin (6 páginas separadas, sem limite de tempo)
     const adminMatch =
-      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|exportar-pedidos|exportar-catalogo|gerar-link|revogar-link|status-pedido|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|chat-enviar-link|chat-apagar-msg|chat-limpar|chat-estender|encerrar-chat|adicionar-produto|editar-produto|remover-produto|importar-catalogo|adicionar-cupom|remover-cupom|salvar-config|sair))?(?:\/([A-Za-z0-9_-]{20,64}))?$/.exec(
+      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|exportar-pedidos|exportar-catalogo|gerar-link|revogar-link|status-pedido|pagamento-pedido|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|chat-enviar-link|chat-apagar-msg|chat-limpar|chat-estender|encerrar-chat|adicionar-produto|editar-produto|remover-produto|importar-catalogo|adicionar-cupom|remover-cupom|salvar-config|sair))?(?:\/([A-Za-z0-9_-]{20,64}))?$/.exec(
         pathname
       );
     if (adminMatch) {
@@ -2966,6 +3228,23 @@ export function createAppServer(options = {}) {
           if (order && ORDER_STATUSES.includes(nextStatus)) {
             order.status = nextStatus;
             adminSession.flash = { type: "ok", message: `Encomenda ${code} atualizada para "${nextStatus}".` };
+          }
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/encomendas` });
+          res.end();
+          return;
+        }
+
+        if (action === "pagamento-pedido") {
+          const code = (params.get("order_code") || "").trim();
+          const nextPay = params.get("payment_status") === "Pago" ? "Pago" : "Pendente";
+          const order = storedOrders.get(code);
+          if (order) {
+            order.paymentStatus = nextPay;
+            const room = order.chatToken ? getValidChatRoom(order.chatToken) : null;
+            if (room && nextPay === "Pago") {
+              appendChatMessage(room, "system", "Sistema", `Pagamento da encomenda ${code} confirmado!`);
+            }
+            adminSession.flash = { type: "ok", message: `Pagamento de ${code} marcado como "${nextPay}".` };
           }
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/encomendas` });
           res.end();
@@ -3291,20 +3570,34 @@ export function createAppServer(options = {}) {
           const feeLabel = (params.get("delivery_fee_label") || "").trim().slice(0, 40) || "Taxa de entrega";
           const deliveryFee = parseMoneyInput(params.get("delivery_fee"));
           const whatsappNumber = sanitizePhoneDigits(params.get("whatsapp_number") || "");
+          const pixKey = (params.get("pix_key") || "").trim().slice(0, 77);
+          const pixMerchantName = sanitizePixAscii(params.get("pix_merchant_name") || "APP NATAL", 25, "APP NATAL");
+          const pixMerchantCity = sanitizePixAscii(params.get("pix_merchant_city") || "SAO PAULO", 15, "SAO PAULO");
+          const acceptPix = params.get("accept_pix") === "1";
+          const acceptCardOnDelivery = params.get("accept_card") === "1";
+          const acceptCashOnDelivery = params.get("accept_cash") === "1";
           const defaultInviteTemplate = (params.get("default_invite_template") || "").trim().slice(0, 500);
 
           if (Number.isNaN(deliveryFee) || defaultInviteTemplate.length < 5) {
             adminSession.flash = { type: "error", message: "Informe um valor de taxa válido (0 ou maior) e um texto de convite." };
+          } else if (!acceptPix && !acceptCardOnDelivery && !acceptCashOnDelivery) {
+            adminSession.flash = { type: "error", message: "Mantenha pelo menos uma forma de pagamento ativada." };
           } else {
             appSettings = {
               ...appSettings,
               deliveryFee,
               deliveryFeeLabel: feeLabel,
               whatsappNumber,
+              pixKey,
+              pixMerchantName,
+              pixMerchantCity,
+              acceptPix,
+              acceptCardOnDelivery,
+              acceptCashOnDelivery,
               defaultInviteTemplate,
             };
             persistSettings();
-            adminSession.flash = { type: "ok", message: "Configurações de entrega, WhatsApp e convite padrão salvas." };
+            adminSession.flash = { type: "ok", message: "Configurações de pagamento (Pix/Entrega), WhatsApp e convite salvas." };
           }
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/config` });
           res.end();

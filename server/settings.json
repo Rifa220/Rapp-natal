@@ -3,5 +3,11 @@
   "deliveryFee": 10.0,
   "deliveryFeeLabel": "Taxa de entrega",
   "whatsappNumber": "",
+  "pixKey": "",
+  "pixMerchantName": "APP NATAL",
+  "pixMerchantCity": "SAO PAULO",
+  "acceptPix": true,
+  "acceptCardOnDelivery": true,
+  "acceptCashOnDelivery": true,
   "defaultInviteTemplate": "Olá, {nome}!\n\nSeu link exclusivo para fazer a encomenda já está disponível:\n{link}\n\nEste convite é pessoal, de uso único e válido por {tempo}."
 }

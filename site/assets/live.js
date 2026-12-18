@@ -6,6 +6,34 @@
 
   const mode = body.dataset.liveMode || "";
   const endpoint = body.dataset.liveEndpoint || "";
+
+  // Botão "Copiar código Pix" na tela de confirmação do pedido
+  const copyPixBtn = document.querySelector("[data-copy-pix]");
+  const pixCodeEl = document.querySelector("[data-pix-code]");
+  if (copyPixBtn && pixCodeEl) {
+    copyPixBtn.addEventListener("click", async function () {
+      const code = pixCodeEl.textContent || "";
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(code);
+        } else {
+          const range = document.createRange();
+          range.selectNodeContents(pixCodeEl);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          document.execCommand("copy");
+        }
+        copyPixBtn.textContent = "Código Pix copiado!";
+        setTimeout(function () {
+          copyPixBtn.textContent = "Copiar código Pix";
+        }, 2500);
+      } catch {
+        // Usuário pode copiar manualmente da caixa
+      }
+    });
+  }
+
   if (!mode || !endpoint) return;
 
   const tab = body.dataset.liveTab || "";
