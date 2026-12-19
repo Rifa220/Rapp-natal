@@ -599,6 +599,7 @@
         const activeCls = c.id === state.activeConvId ? " active" : "";
         const unreadHtml = c.unread > 0 ? `<span class="wa-badge-count">${c.unread}</span>` : "";
         const muteHtml = c.muted ? `<span class="wa-muted-xs" title="Silenciada">🔕</span>` : "";
+        const liveCallHtml = c.activeCall && c.activeCall.count > 0 ? `<span class="wa-live-call-pill">${c.activeCall.callType === "video" ? "📹" : "📞"} ${c.activeCall.count}</span>` : "";
         const onlineDot = c.online ? `<span class="wa-online-dot" title="Online"></span>` : "";
         const displayTime = formatLocalTime(c.lastTimestamp) || c.lastTime || "";
         return `<button class="wa-conv-item${activeCls}" type="button" data-select-conv="${esc(c.id)}">
@@ -610,7 +611,7 @@
             </span>
             <span class="wa-conv-bottom">
               <span class="wa-conv-preview">${esc(c.lastPreview)}</span>
-              <span class="wa-row-gap">${muteHtml}${onlineDot}${unreadHtml}</span>
+              <span class="wa-row-gap">${liveCallHtml}${muteHtml}${onlineDot}${unreadHtml}</span>
             </span>
           </span>
         </button>`;
@@ -771,10 +772,24 @@
         subEl.classList.remove("online");
       }
     }
-    // Ligações 1-a-1 disponíveis em conversas diretas
+    // Ligações de voz e vídeo disponíveis em conversas 1-a-1 E em Grupos (multi-usuários)!
     $$("[data-start-call]").forEach((b) => {
-      b.hidden = conv.type !== "dm";
+      b.hidden = false;
     });
+    const joinBanner = $("[data-call-join-banner]");
+    const joinTitle = $("[data-call-join-title]");
+    const joinSub = $("[data-call-join-sub]");
+    if (joinBanner) {
+      if (conv.activeCall && conv.activeCall.count > 0 && activeCallConvId !== conv.id) {
+        const icon = conv.activeCall.callType === "video" ? "📹" : "📞";
+        const names = (conv.activeCall.participants || []).map((p) => p.name).slice(0, 4).join(", ");
+        if (joinTitle) joinTitle.textContent = `${icon} Chamada em andamento (${conv.activeCall.count} pessoa${conv.activeCall.count > 1 ? "s" : ""})`;
+        if (joinSub) joinSub.textContent = names ? `Na chamada: ${names}` : "Toque para entrar agora";
+        joinBanner.hidden = false;
+      } else {
+        joinBanner.hidden = true;
+      }
+    }
     if (muteConvBtn) {
       muteConvBtn.textContent = conv.muted ? "🔕" : "🔔";
       muteConvBtn.classList.toggle("active-toggle", Boolean(conv.muted));
@@ -2470,15 +2485,14 @@
     });
   }
 
-  // ===== Full-Screen WebRTC Voice & Video Calls =====
+  // ===== Full-Screen Multi-User WebRTC Voice & Video Calls (1-a-1 & Grupos!) =====
   const callOverlay = $("[data-call-overlay]");
   const callMini = $("[data-call-mini]");
   const callMiniText = $("[data-call-mini-text]");
   const callMinBtn = $("[data-call-min]");
   const callVideoStage = $("[data-call-video-stage]");
-  const callRemoteVideo = $("[data-call-remote-video]");
+  const callGridEl = $("[data-call-grid]");
   const callLocalVideo = $("[data-call-local-video]");
-  const callRemoteAudio = $("[data-call-remote-audio]");
   const callCenter = $("[data-call-center]");
   const callCenterImg = $("[data-call-center-img]");
   const callCenterLetter = $("[data-call-center-letter]");
@@ -2497,15 +2511,14 @@
   const callFlipBtn = $("[data-call-flip]");
   const callHangupBtn = $("[data-call-hangup]");
 
-  let callPc = null;
+  const peers = new Map(); // userId -> { userId, name, avatarUrl, pc, remoteStream, pendingIce, tileEl, videoEl, avatarWrap, statusEl, disconnectTimer }
+  const earlyIceByPeer = new Map(); // userId -> candidate[]
   let callStream = null;
-  let callTargetId = "";
-  let callConvId = "";
-  let callType = "audio";
-  let callPeerName = "Contato";
+  let activeCallConvId = "";
+  let activeCallType = "audio";
+  let callPeerName = "Chamada";
   let callFacing = "user";
-  let pendingOffer = null;
-  let pendingIce = [];
+  let incomingRing = null;
   let callClock = null;
   let callRingTimeout = null;
   let callStartTs = 0;
@@ -2520,12 +2533,12 @@
   async function sendCallSig(targetUserId, convId, body) {
     await apiJson("/messenger/api/call/signal", {
       method: "POST",
-      body: { targetUserId, convId, ...body },
+      body: { targetUserId, convId, roomMode: true, ...body },
     }).catch(() => {});
   }
 
   function startCallClock() {
-    stopCallClock();
+    if (callClock) return;
     callStartTs = Date.now();
     if (callTimerEl) {
       callTimerEl.textContent = "00:00";
@@ -2536,7 +2549,7 @@
       const sec = Math.floor((Date.now() - callStartTs) / 1000);
       const t = `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
       if (callTimerEl) callTimerEl.textContent = t;
-      if (callMiniText) callMiniText.textContent = `Voltar à ligação (${callPeerName}) · ${t}`;
+      if (callMiniText) callMiniText.textContent = `Voltar à chamada (${callPeerName}) · ${t}`;
     }, 1000);
   }
 
@@ -2561,8 +2574,36 @@
     }
   }
 
+  function updateCallGridLayout() {
+    const count = peers.size;
+    if (callGridEl) {
+      callGridEl.classList.remove("count-1", "count-2", "count-3", "count-4", "count-many");
+      if (count <= 1) callGridEl.classList.add("count-1");
+      else if (count === 2) callGridEl.classList.add("count-2");
+      else if (count === 3) callGridEl.classList.add("count-3");
+      else if (count === 4) callGridEl.classList.add("count-4");
+      else callGridEl.classList.add("count-many");
+    }
+    const hasLocalVid = Boolean(callStream && callStream.getVideoTracks().some((t) => t.readyState === "live" && t.enabled));
+    if (callLocalVideo) callLocalVideo.hidden = !hasLocalVid;
+    if (callFlipBtn) callFlipBtn.hidden = !hasLocalVid;
+
+    const showStage = Boolean(activeCallConvId && (count > 0 || hasLocalVid));
+    if (callVideoStage) callVideoStage.hidden = !showStage;
+    if (callCenter) callCenter.hidden = showStage;
+
+    const totalPeople = count + (activeCallConvId ? 1 : 0);
+    if (activeCallConvId && callStateEl) {
+      if (count === 0) {
+        callStateEl.textContent = activeCallType === "video" ? "Aguardando participantes (vídeo)..." : "Aguardando participantes (voz)...";
+      } else {
+        callStateEl.textContent = `${totalPeople} na chamada · ${activeCallType === "video" ? "Vídeo" : "Voz"}`;
+      }
+    }
+  }
+
   function openCallOverlay(name, avatarUrl, statusText, isVideo, isIncoming) {
-    callPeerName = name || "Contato";
+    callPeerName = name || "Chamada";
     setCallAvatar(callPeerName, avatarUrl || "");
     if (callTopName) callTopName.textContent = callPeerName;
     if (callCenterName) callCenterName.textContent = callPeerName;
@@ -2570,196 +2611,415 @@
     if (callCenterSub) callCenterSub.textContent = statusText;
     if (callIncomingBtns) callIncomingBtns.hidden = !isIncoming;
     if (callActiveBtns) callActiveBtns.hidden = isIncoming;
-    const showVid = Boolean(isVideo && !isIncoming);
-    if (callVideoStage) callVideoStage.hidden = !showVid;
-    if (callCenter) callCenter.hidden = showVid;
-    if (callCamBtn) callCamBtn.hidden = !isVideo;
-    if (callFlipBtn) callFlipBtn.hidden = !isVideo;
     if (callMinBtn) callMinBtn.hidden = isIncoming;
     if (callMini) callMini.hidden = true;
     if (callOverlay) callOverlay.hidden = false;
+    if (callCamBtn) {
+      callCamBtn.hidden = false;
+      callCamBtn.textContent = isVideo ? "📹 Câmera" : "📹 Ligar vídeo";
+      callCamBtn.setAttribute("aria-pressed", isVideo ? "false" : "true");
+    }
+    updateCallGridLayout();
   }
 
-  function resetCall() {
+  function removePeer(userId) {
+    const peer = peers.get(userId);
+    if (!peer) return;
+    if (peer.disconnectTimer) clearTimeout(peer.disconnectTimer);
+    try {
+      peer.pc.onicecandidate = null;
+      peer.pc.ontrack = null;
+      peer.pc.onconnectionstatechange = null;
+      peer.pc.oniceconnectionstatechange = null;
+      peer.pc.close();
+    } catch {}
+    if (peer.videoEl) peer.videoEl.srcObject = null;
+    if (peer.tileEl && peer.tileEl.parentNode) peer.tileEl.remove();
+    peers.delete(userId);
+    updateCallGridLayout();
+  }
+
+  function resetCallLocal() {
     clearCallRingTimeout();
     stopRingtone();
     stopCallClock();
-    if (callPc) {
-      try {
-        callPc.onicecandidate = null;
-        callPc.ontrack = null;
-        callPc.onconnectionstatechange = null;
-        callPc.close();
-      } catch {}
-      callPc = null;
-    }
+    for (const uid of [...peers.keys()]) removePeer(uid);
+    earlyIceByPeer.clear();
     if (callStream) {
       callStream.getTracks().forEach((t) => t.stop());
       callStream = null;
     }
-    if (callRemoteVideo) callRemoteVideo.srcObject = null;
-    if (callLocalVideo) callLocalVideo.srcObject = null;
-    if (callRemoteAudio) callRemoteAudio.srcObject = null;
+    if (callLocalVideo) {
+      callLocalVideo.srcObject = null;
+      callLocalVideo.hidden = true;
+    }
+    if (callGridEl) callGridEl.innerHTML = "";
     if (callOverlay) callOverlay.hidden = true;
     if (callMini) callMini.hidden = true;
     if (callMuteBtn) { callMuteBtn.textContent = "🎤 Mudo"; callMuteBtn.setAttribute("aria-pressed", "false"); }
     if (callCamBtn) { callCamBtn.textContent = "📹 Câmera"; callCamBtn.setAttribute("aria-pressed", "false"); }
-    callTargetId = "";
-    callConvId = "";
-    pendingOffer = null;
-    pendingIce = [];
+    activeCallConvId = "";
+    incomingRing = null;
+    renderActiveChatHeader();
   }
 
-  function makePc(targetId, convId) {
-    const pc = new RTCPeerConnection({ iceServers: state.iceServers });
+  async function leaveCallRoom(notifyServer = true) {
+    const cid = activeCallConvId;
+    resetCallLocal();
+    if (notifyServer && cid) {
+      await apiJson(`/messenger/api/conversations/${cid}/call/leave`, { method: "POST", body: {} }).catch(() => {});
+      refreshMe();
+    }
+  }
+
+  function createPeerTile(userId, name, avatarUrl) {
+    const tileEl = document.createElement("div");
+    tileEl.className = "wa-call-tile";
+    tileEl.dataset.peerTile = userId;
+
+    const videoEl = document.createElement("video");
+    videoEl.className = "wa-call-tile-video";
+    videoEl.autoplay = true;
+    videoEl.playsInline = true;
+    videoEl.setAttribute("playsinline", "");
+    videoEl.setAttribute("autoplay", "");
+    videoEl.hidden = true;
+
+    const avatarWrap = document.createElement("div");
+    avatarWrap.className = "wa-call-tile-avatar";
+    const ring = document.createElement("div");
+    ring.className = "wa-avatar-circle wa-avatar-xl";
+    ring.innerHTML = renderAvatarInner(name, avatarUrl);
+    const statusEl = document.createElement("span");
+    statusEl.className = "wa-muted-xs";
+    statusEl.textContent = "Conectando...";
+    avatarWrap.appendChild(ring);
+    avatarWrap.appendChild(statusEl);
+
+    const labelEl = document.createElement("div");
+    labelEl.className = "wa-call-tile-label";
+    labelEl.textContent = name || "Participante";
+
+    tileEl.appendChild(videoEl);
+    tileEl.appendChild(avatarWrap);
+    tileEl.appendChild(labelEl);
+    if (callGridEl) callGridEl.appendChild(tileEl);
+    return { tileEl, videoEl, avatarWrap, statusEl };
+  }
+
+  function ensurePeer(userId, name, avatarUrl) {
+    if (peers.has(userId)) return peers.get(userId);
+    const ui = createPeerTile(userId, name, avatarUrl);
+    const remoteStream = new MediaStream();
+    const pc = new RTCPeerConnection({ iceServers: state.iceServers, iceCandidatePoolSize: 4 });
+    const peer = {
+      userId,
+      name: name || "Participante",
+      avatarUrl: avatarUrl || "",
+      pc,
+      remoteStream,
+      pendingIce: earlyIceByPeer.get(userId) || [],
+      disconnectTimer: null,
+      ...ui,
+    };
+    earlyIceByPeer.delete(userId);
+    peers.set(userId, peer);
+
+    if (callStream) {
+      callStream.getTracks().forEach((tr) => pc.addTrack(tr, callStream));
+    }
+
     pc.onicecandidate = (ev) => {
-      if (ev.candidate) sendCallSig(targetId, convId, { type: "ice", callType, candidate: ev.candidate });
+      if (ev.candidate && activeCallConvId) {
+        sendCallSig(userId, activeCallConvId, { type: "ice", callType: activeCallType, candidate: ev.candidate });
+      }
     };
+
+    const syncRemoteVideoVisibility = () => {
+      const vTracks = peer.remoteStream.getVideoTracks();
+      const hasLiveVideo = vTracks.some((t) => t.readyState === "live" && t.enabled && !t.muted);
+      const hasAnyVideo = vTracks.some((t) => t.readyState === "live");
+      peer.videoEl.hidden = !hasAnyVideo;
+      peer.avatarWrap.hidden = hasLiveVideo;
+      peer.videoEl.play().catch(() => {});
+      updateCallGridLayout();
+    };
+
     pc.ontrack = (ev) => {
-      const stream = ev.streams && ev.streams[0];
-      if (!stream) return;
-      if (callType === "video" && callRemoteVideo) {
-        callRemoteVideo.srcObject = stream;
-        if (callVideoStage) callVideoStage.hidden = false;
-        if (callCenter) callCenter.hidden = true;
-      } else if (callRemoteAudio) {
-        callRemoteAudio.srcObject = stream;
+      if (ev.track) {
+        if (!peer.remoteStream.getTracks().some((t) => t.id === ev.track.id)) {
+          peer.remoteStream.addTrack(ev.track);
+        }
+        ev.track.onunmute = syncRemoteVideoVisibility;
+        ev.track.onmute = syncRemoteVideoVisibility;
+        ev.track.onended = syncRemoteVideoVisibility;
       }
+      if (ev.streams && ev.streams[0]) {
+        ev.streams[0].getTracks().forEach((tr) => {
+          if (!peer.remoteStream.getTracks().some((t) => t.id === tr.id)) {
+            peer.remoteStream.addTrack(tr);
+          }
+        });
+      }
+      if (peer.videoEl.srcObject !== peer.remoteStream) {
+        peer.videoEl.srcObject = peer.remoteStream;
+      }
+      peer.statusEl.textContent = "Conectado";
+      syncRemoteVideoVisibility();
+      stopRingtone();
+      clearCallRingTimeout();
+      startCallClock();
     };
-    pc.onconnectionstatechange = () => {
-      if (!callPc) return;
-      if (pc.connectionState === "connected") {
+
+    const handleState = () => {
+      const st = pc.connectionState || pc.iceConnectionState;
+      if (st === "connected" || st === "completed") {
+        if (peer.disconnectTimer) {
+          clearTimeout(peer.disconnectTimer);
+          peer.disconnectTimer = null;
+        }
+        peer.statusEl.textContent = "Conectado";
         stopRingtone();
-        const txt = callType === "video" ? "Chamada de vídeo" : "Ligação de voz";
-        if (callStateEl) callStateEl.textContent = txt;
-        if (callCenterSub) callCenterSub.textContent = txt;
+        clearCallRingTimeout();
         startCallClock();
-      } else if (["failed", "disconnected", "closed"].includes(pc.connectionState)) {
-        resetCall();
+        syncRemoteVideoVisibility();
+      } else if (st === "disconnected") {
+        peer.statusEl.textContent = "Reconectando...";
+        if (!peer.disconnectTimer) {
+          peer.disconnectTimer = setTimeout(() => {
+            if (peers.has(userId) && ["disconnected", "failed", "closed"].includes(pc.connectionState)) {
+              removePeer(userId);
+            }
+          }, 6000);
+        }
+      } else if (st === "failed" || st === "closed") {
+        removePeer(userId);
       }
     };
-    return pc;
+    pc.onconnectionstatechange = handleState;
+    pc.oniceconnectionstatechange = handleState;
+
+    updateCallGridLayout();
+    return peer;
+  }
+
+  async function acquireLocalMedia(wantVideo) {
+    const audioConstraint = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+    if (!wantVideo) {
+      return await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: false });
+    }
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: audioConstraint,
+        video: { facingMode: callFacing, width: { ideal: 640, max: 1280 }, height: { ideal: 480, max: 720 } },
+      });
+    } catch {
+      try {
+        return await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: true });
+      } catch {
+        showToast("Câmera indisponível", "Entrando apenas com áudio na chamada.");
+        return await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: false });
+      }
+    }
+  }
+
+  async function joinCallRoom(convId, type, title, avatarUrl) {
+    if (!convId || activeCallConvId) return;
+    stopRingtone();
+    incomingRing = null;
+    activeCallConvId = convId;
+    activeCallType = type === "video" ? "video" : "audio";
+    callFacing = "user";
+    openCallOverlay(title || "Chamada", avatarUrl || "", activeCallType === "video" ? "Conectando vídeo..." : "Conectando voz...", activeCallType === "video", false);
+    renderActiveChatHeader();
+
+    try {
+      callStream = await acquireLocalMedia(activeCallType === "video");
+      if (callLocalVideo) {
+        callLocalVideo.srcObject = callStream;
+        callLocalVideo.muted = true;
+        callLocalVideo.play().catch(() => {});
+      }
+      updateCallGridLayout();
+
+      const res = await apiJson(`/messenger/api/conversations/${convId}/call/join`, {
+        method: "POST",
+        body: { callType: activeCallType },
+      });
+      if (!res.ok || !res.data.ok) {
+        throw new Error(res.data.error || "Não foi possível entrar na chamada.");
+      }
+
+      const existing = res.data.existingParticipants || [];
+      if (existing.length > 0) {
+        startCallClock();
+        for (const p of existing) {
+          const peer = ensurePeer(p.id, p.name, p.avatarUrl);
+          const offer = await peer.pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
+          await peer.pc.setLocalDescription(offer);
+          await sendCallSig(p.id, convId, { type: "offer", callType: activeCallType, sdp: offer });
+        }
+      } else {
+        clearCallRingTimeout();
+        callRingTimeout = setTimeout(() => {
+          if (activeCallConvId === convId && peers.size === 0) {
+            leaveCallRoom(true);
+            showToast("Chamada", "Ninguém entrou na chamada (45s).");
+          }
+        }, 45000);
+      }
+      refreshMe();
+    } catch (err) {
+      await leaveCallRoom(true);
+      showToast("Chamada", String(err?.message || "Libere microfone/câmera para entrar na chamada."));
+    }
   }
 
   async function startOutgoingCall(type) {
     const conv = getActiveConv();
-    if (!conv || conv.type !== "dm" || !conv.peerId || callPc || pendingOffer) return;
-    callType = type === "video" ? "video" : "audio";
-    callTargetId = conv.peerId;
-    callConvId = conv.id;
-    callFacing = "user";
-    openCallOverlay(conv.title, conv.avatarUrl, callType === "video" ? "Chamando em vídeo..." : "Chamando por voz...", callType === "video", false);
-    try {
-      callStream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        video: callType === "video" ? { facingMode: callFacing, width: { ideal: 1280 }, height: { ideal: 720 } } : false,
-      });
-      if (callType === "video" && callLocalVideo) callLocalVideo.srcObject = callStream;
-      callPc = makePc(callTargetId, callConvId);
-      callStream.getTracks().forEach((tr) => callPc.addTrack(tr, callStream));
-      const offer = await callPc.createOffer();
-      await callPc.setLocalDescription(offer);
-      await sendCallSig(callTargetId, callConvId, { type: "offer", callType, sdp: offer });
-      clearCallRingTimeout();
-      callRingTimeout = setTimeout(() => {
-        if (callPc && !callClock) {
-          if (callTargetId) sendCallSig(callTargetId, callConvId, { type: "hangup", callType });
-          resetCall();
-          showToast("Ligação", "Sem resposta (45s).");
-        }
-      }, 45000);
-    } catch {
-      resetCall();
-      showToast("Permissão necessária", "Libere microfone" + (callType === "video" ? " e câmera" : "") + " para ligar.");
-    }
+    if (!conv || activeCallConvId || incomingRing) return;
+    await joinCallRoom(conv.id, type, conv.title, conv.avatarUrl);
   }
 
   async function acceptIncomingCall() {
-    if (!pendingOffer) return;
-    const inc = pendingOffer;
-    pendingOffer = null;
+    if (!incomingRing) return;
+    const inc = incomingRing;
+    incomingRing = null;
     stopRingtone();
-    callTargetId = inc.fromUserId;
-    callConvId = inc.convId || "";
-    callType = inc.callType === "video" ? "video" : "audio";
-    openCallOverlay(inc.callerName, inc.callerAvatarUrl, "Conectando...", callType === "video", false);
-    try {
-      callStream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        video: callType === "video" ? { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } } : false,
-      });
-      if (callType === "video" && callLocalVideo) callLocalVideo.srcObject = callStream;
-      callPc = makePc(callTargetId, callConvId);
-      callStream.getTracks().forEach((tr) => callPc.addTrack(tr, callStream));
-      await callPc.setRemoteDescription(new RTCSessionDescription(inc.sdp));
-      for (const c of pendingIce) {
-        try { await callPc.addIceCandidate(new RTCIceCandidate(c)); } catch {}
-      }
-      pendingIce = [];
-      const ans = await callPc.createAnswer();
-      await callPc.setLocalDescription(ans);
-      await sendCallSig(callTargetId, callConvId, { type: "answer", callType, sdp: ans });
-    } catch {
-      await sendCallSig(callTargetId, callConvId, { type: "reject", callType });
-      resetCall();
-      showToast("Erro ao atender", "Permita microfone e câmera no aparelho.");
-    }
+    await joinCallRoom(inc.convId, inc.callType, inc.callerName, inc.callerAvatarUrl);
   }
 
   async function handleCallEvent(sig) {
     if (!sig || !sig.type) return;
-    if (sig.type === "offer") {
-      if (callPc || pendingOffer) {
-        sendCallSig(sig.fromUserId, sig.convId, { type: "busy", callType: sig.callType });
+
+    if (sig.type === "room_ring") {
+      if (activeCallConvId === sig.convId) return;
+      if (activeCallConvId || incomingRing) {
+        showToast("Chamada em andamento", `${sig.callerName} iniciou uma chamada.`);
         return;
       }
-      pendingOffer = sig;
-      pendingIce = [];
-      callTargetId = sig.fromUserId;
-      callConvId = sig.convId || "";
-      callType = sig.callType === "video" ? "video" : "audio";
+      incomingRing = sig;
       openCallOverlay(
-        sig.callerName || "Contato",
+        sig.callerName || "Chamada",
         sig.callerAvatarUrl || "",
-        callType === "video" ? "📹 Chamada de vídeo recebida" : "📞 Ligação de voz recebida",
-        callType === "video",
+        sig.callType === "video" ? "📹 Chamada de vídeo recebida" : "📞 Ligação de voz recebida",
+        sig.callType === "video",
         true
       );
       startRingtone();
       return;
     }
-    if (sig.type === "answer" && callPc && sig.sdp) {
-      try {
-        clearCallRingTimeout();
-        await callPc.setRemoteDescription(new RTCSessionDescription(sig.sdp));
-        for (const c of pendingIce) {
-          try { await callPc.addIceCandidate(new RTCIceCandidate(c)); } catch {}
-        }
-        pendingIce = [];
-        stopRingtone();
-        startCallClock();
-      } catch {}
-      return;
-    }
-    if (sig.type === "ice" && sig.candidate) {
-      if (callPc && callPc.remoteDescription) {
-        try { await callPc.addIceCandidate(new RTCIceCandidate(sig.candidate)); } catch {}
-      } else {
-        pendingIce.push(sig.candidate);
+
+    if (sig.type === "room_ended") {
+      if (incomingRing && incomingRing.convId === sig.convId) {
+        resetCallLocal();
+        showToast("Chamada", "A chamada foi encerrada.");
       }
       return;
     }
-    if (["reject", "busy", "hangup"].includes(sig.type)) {
-      const msg = sig.type === "reject" ? "Ligação recusada." : sig.type === "busy" ? "Contato ocupado." : "Ligação encerrada.";
-      resetCall();
-      showToast("Ligação", msg);
+
+    if (sig.type === "peer_left") {
+      if (activeCallConvId === sig.convId && sig.fromUserId) {
+        removePeer(sig.fromUserId);
+        showToast("Chamada", `${sig.callerName || "Participante"} saiu da chamada.`);
+      }
+      return;
+    }
+
+    if (sig.type === "offer" && sig.sdp) {
+      // Oferta de sala multi-usuário (já estamos na sala!)
+      if (activeCallConvId && sig.convId === activeCallConvId) {
+        const peer = ensurePeer(sig.fromUserId, sig.callerName, sig.callerAvatarUrl);
+        try {
+          await peer.pc.setRemoteDescription(new RTCSessionDescription(sig.sdp));
+          for (const c of peer.pendingIce) {
+            try { await peer.pc.addIceCandidate(new RTCIceCandidate(c)); } catch {}
+          }
+          peer.pendingIce = [];
+          const ans = await peer.pc.createAnswer();
+          await peer.pc.setLocalDescription(ans);
+          await sendCallSig(sig.fromUserId, activeCallConvId, { type: "answer", callType: activeCallType, sdp: ans });
+        } catch {}
+        return;
+      }
+      // Fallback caso venha oferta direta antes de clicar Atender
+      if (!activeCallConvId && !incomingRing) {
+        incomingRing = {
+          convId: sig.convId,
+          fromUserId: sig.fromUserId,
+          callerName: sig.callerName,
+          callerAvatarUrl: sig.callerAvatarUrl,
+          callType: sig.callType,
+        };
+        openCallOverlay(
+          sig.callerName || "Contato",
+          sig.callerAvatarUrl || "",
+          sig.callType === "video" ? "📹 Chamada de vídeo recebida" : "📞 Ligação de voz recebida",
+          sig.callType === "video",
+          true
+        );
+        startRingtone();
+      }
+      return;
+    }
+
+    if (sig.type === "answer" && sig.sdp) {
+      const peer = peers.get(sig.fromUserId);
+      if (peer) {
+        try {
+          await peer.pc.setRemoteDescription(new RTCSessionDescription(sig.sdp));
+          for (const c of peer.pendingIce) {
+            try { await peer.pc.addIceCandidate(new RTCIceCandidate(c)); } catch {}
+          }
+          peer.pendingIce = [];
+          stopRingtone();
+          clearCallRingTimeout();
+          startCallClock();
+        } catch {}
+      }
+      return;
+    }
+
+    if (sig.type === "ice" && sig.candidate) {
+      const peer = peers.get(sig.fromUserId);
+      if (peer && peer.pc.remoteDescription) {
+        try { await peer.pc.addIceCandidate(new RTCIceCandidate(sig.candidate)); } catch {}
+      } else if (peer) {
+        peer.pendingIce.push(sig.candidate);
+      } else {
+        const arr = earlyIceByPeer.get(sig.fromUserId) || [];
+        arr.push(sig.candidate);
+        earlyIceByPeer.set(sig.fromUserId, arr.slice(-40));
+      }
+      return;
+    }
+
+    if (sig.type === "reject" && activeCallConvId === sig.convId && peers.size === 0) {
+      const conv = state.conversations.find((c) => c.id === sig.convId);
+      if (conv && conv.type === "dm") {
+        await leaveCallRoom(true);
+        showToast("Ligação", "Ligação recusada.");
+      }
     }
   }
 
   $$("[data-start-call]").forEach((b) => b.addEventListener("click", () => startOutgoingCall(b.dataset.startCall)));
+  $$("[data-join-active-call]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const conv = getActiveConv();
+      if (conv) joinCallRoom(conv.id, b.dataset.joinActiveCall, conv.title, conv.avatarUrl);
+    });
+  });
   if (callAcceptBtn) callAcceptBtn.addEventListener("click", acceptIncomingCall);
-  if (callRejectBtn) callRejectBtn.addEventListener("click", () => { if (callTargetId) sendCallSig(callTargetId, callConvId, { type: "reject", callType }); resetCall(); });
-  if (callHangupBtn) callHangupBtn.addEventListener("click", () => { if (callTargetId) sendCallSig(callTargetId, callConvId, { type: "hangup", callType }); resetCall(); });
+  if (callRejectBtn) {
+    callRejectBtn.addEventListener("click", () => {
+      if (incomingRing) {
+        sendCallSig(incomingRing.fromUserId, incomingRing.convId, { type: "reject", callType: incomingRing.callType });
+      }
+      resetCallLocal();
+    });
+  }
+  if (callHangupBtn) callHangupBtn.addEventListener("click", () => leaveCallRoom(true));
   if (callMinBtn) callMinBtn.addEventListener("click", () => { if (callOverlay) callOverlay.hidden = true; if (callMini) callMini.hidden = false; });
   if (callMini) callMini.addEventListener("click", () => { if (callOverlay) callOverlay.hidden = false; callMini.hidden = true; });
   if (callMuteBtn) {
@@ -2774,32 +3034,70 @@
     });
   }
   if (callCamBtn) {
-    callCamBtn.addEventListener("click", () => {
+    callCamBtn.addEventListener("click", async () => {
       if (!callStream) return;
       const tracks = callStream.getVideoTracks();
-      if (!tracks.length) return;
-      const next = !tracks[0].enabled;
-      tracks.forEach((t) => (t.enabled = next));
-      callCamBtn.textContent = next ? "📹 Câmera" : "🚫 Câmera off";
-      callCamBtn.setAttribute("aria-pressed", next ? "false" : "true");
+      if (tracks.length > 0) {
+        const next = !tracks[0].enabled;
+        tracks.forEach((t) => (t.enabled = next));
+        callCamBtn.textContent = next ? "📹 Câmera" : "🚫 Câmera off";
+        callCamBtn.setAttribute("aria-pressed", next ? "false" : "true");
+        updateCallGridLayout();
+        return;
+      }
+      // Se estava só em voz e clicou "Ligar vídeo", ativa a câmera e renegocia com todos os peers!
+      try {
+        const vs = await navigator.mediaDevices.getUserMedia({ video: { facingMode: callFacing, width: { ideal: 640 } }, audio: false });
+        const vt = vs.getVideoTracks()[0];
+        if (!vt) return;
+        callStream.addTrack(vt);
+        activeCallType = "video";
+        if (callLocalVideo) {
+          callLocalVideo.srcObject = callStream;
+          callLocalVideo.play().catch(() => {});
+        }
+        for (const peer of peers.values()) {
+          peer.pc.addTrack(vt, callStream);
+          const offer = await peer.pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
+          await peer.pc.setLocalDescription(offer);
+          await sendCallSig(peer.userId, activeCallConvId, { type: "offer", callType: "video", sdp: offer });
+        }
+        callCamBtn.textContent = "📹 Câmera";
+        callCamBtn.setAttribute("aria-pressed", "false");
+        updateCallGridLayout();
+      } catch {
+        showToast("Câmera", "Não foi possível ativar a câmera.");
+      }
     });
   }
   if (callFlipBtn) {
     callFlipBtn.addEventListener("click", async () => {
-      if (!callPc || !callStream || callType !== "video") return;
+      if (!callStream) return;
       callFacing = callFacing === "user" ? "environment" : "user";
       try {
         const ns = await navigator.mediaDevices.getUserMedia({ video: { facingMode: callFacing }, audio: false });
         const nt = ns.getVideoTracks()[0];
         if (!nt) return;
-        const sender = callPc.getSenders().find((s) => s.track && s.track.kind === "video");
-        if (sender) await sender.replaceTrack(nt);
+        for (const peer of peers.values()) {
+          const sender = peer.pc.getSenders().find((s) => s.track && s.track.kind === "video");
+          if (sender) await sender.replaceTrack(nt);
+        }
         callStream.getVideoTracks().forEach((old) => { old.stop(); callStream.removeTrack(old); });
         callStream.addTrack(nt);
-        if (callLocalVideo) callLocalVideo.srcObject = callStream;
+        if (callLocalVideo) {
+          callLocalVideo.srcObject = callStream;
+          callLocalVideo.play().catch(() => {});
+        }
       } catch {}
     });
   }
+  window.addEventListener("pagehide", () => {
+    if (activeCallConvId && navigator.sendBeacon) {
+      try {
+        navigator.sendBeacon(`/messenger/api/conversations/${activeCallConvId}/call/leave`, "{}");
+      } catch {}
+    }
+  });
 
   // ===== SSE Real-Time Stream =====
   let typingHide = null;

@@ -4,7 +4,7 @@
  */
 "use strict";
 
-const CACHE_NAME = "natal-chat-shell-v1";
+const CACHE_NAME = "natal-chat-shell-v2";
 const SHELL_ASSETS = [
   "/assets/messenger.css",
   "/assets/messenger.js",

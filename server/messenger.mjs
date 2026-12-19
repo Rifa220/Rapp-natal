@@ -148,7 +148,16 @@ function decodeValidatedAudio(dataUrl) {
 }
 
 function buildIceServers() {
-  const servers = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
+  const servers = [
+    {
+      urls: [
+        "stun:stun.cloudflare.com:3478",
+        "stun:stun.l.google.com:19302",
+        "stun:stun1.l.google.com:19302",
+        "stun:stun2.l.google.com:19302",
+      ],
+    },
+  ];
   const turnUrl = String(process.env.TURN_URL || "").trim();
   if (turnUrl) {
     const turnEntry = { urls: turnUrl.split(",").map((s) => s.trim()).filter(Boolean) };
@@ -478,6 +487,17 @@ function renderMessengerHtml(inviteCode = "", options = {}) {
           <button class="wa-icon-btn" type="button" data-unpin-msg title="Desafixar mensagem">×</button>
         </div>
 
+        <div class="wa-call-join-banner" data-call-join-banner hidden>
+          <div class="wa-call-join-info">
+            <strong data-call-join-title>📞 Chamada em andamento</strong>
+            <span class="wa-muted-xs" data-call-join-sub>Toque para entrar na chamada</span>
+          </div>
+          <div class="wa-row-gap">
+            <button class="wa-btn wa-btn-sm wa-btn-primary" type="button" data-join-active-call="audio">📞 Entrar Voz</button>
+            <button class="wa-btn wa-btn-sm wa-btn-primary" type="button" data-join-active-call="video">📹 Entrar Vídeo</button>
+          </div>
+        </div>
+
         <div class="wa-messages-wrap">
           <div class="wa-messages-area" data-messages-area></div>
           <button class="wa-scroll-down" type="button" data-scroll-bottom hidden title="Ir para o final">↓</button>
@@ -731,14 +751,13 @@ function renderMessengerHtml(inviteCode = "", options = {}) {
     <span data-call-mini-text>Voltar à ligação · 00:00</span>
   </button>
 
-  <!-- Chamada de Voz e Vídeo em TELA INTEIRA (100vw × 100dvh) -->
+  <!-- Chamada de Voz e Vídeo em TELA INTEIRA (1-a-1 e em Grupo!) -->
   <div class="wa-call-overlay" data-call-overlay hidden role="dialog" aria-modal="true" aria-label="Chamada de voz ou vídeo">
     <div class="wa-call-screen">
       <div class="wa-call-video-stage" data-call-video-stage hidden>
-        <video class="wa-remote-video" data-call-remote-video autoplay playsinline></video>
+        <div class="wa-call-grid" data-call-grid></div>
         <video class="wa-local-video" data-call-local-video autoplay muted playsinline></video>
       </div>
-      <audio data-call-remote-audio autoplay playsinline></audio>
 
       <div class="wa-call-top">
         <div class="wa-call-top-peer">
@@ -770,9 +789,9 @@ function renderMessengerHtml(inviteCode = "", options = {}) {
         </div>
         <div class="wa-call-btns" data-call-active hidden>
           <button class="wa-cbtn wa-cbtn-tool" type="button" data-call-mute aria-pressed="false">🎤 Mudo</button>
-          <button class="wa-cbtn wa-cbtn-tool" type="button" data-call-cam aria-pressed="false" hidden>📹 Câmera</button>
+          <button class="wa-cbtn wa-cbtn-tool" type="button" data-call-cam aria-pressed="false">📹 Câmera</button>
           <button class="wa-cbtn wa-cbtn-tool" type="button" data-call-flip hidden>🔄 Virar</button>
-          <button class="wa-cbtn wa-cbtn-reject" type="button" data-call-hangup>📞 Desligar</button>
+          <button class="wa-cbtn wa-cbtn-reject" type="button" data-call-hangup>📞 Sair</button>
         </div>
       </div>
     </div>
@@ -800,7 +819,26 @@ export function createMessengerModule(options = {}) {
   const mediaCache = new Map(); // mediaKey -> { contentType, buffer, dataUrl }
   const syncedCloudMedia = new Set(); // mediaKeys já salvos em chaves individuais no Redis
   const userSseClients = new Map(); // userId -> Set<res>
-  const pendingCalls = new Map(); // targetUserId -> callPayload
+  const pendingCalls = new Map(); // targetUserId -> callPayload (1-a-1 ou convite de sala)
+  const pendingCallIce = new Map(); // targetUserId -> [{ payload, ts }]
+  const activeCallRooms = new Map(); // convId -> { convId, callType, startedBy, startedAt, participants: Map<userId, {...}> }
+
+  function formatCallRoom(room) {
+    if (!room || room.participants.size === 0) return null;
+    const list = [...room.participants.values()].map((p) => ({
+      id: p.userId,
+      name: p.name,
+      avatarUrl: p.avatarUrl,
+      callType: p.callType || room.callType,
+    }));
+    return {
+      convId: room.convId,
+      callType: room.callType,
+      startedAt: room.startedAt,
+      count: list.length,
+      participants: list,
+    };
+  }
   const loginLimiter = createRateLimiter({ maxAttempts: 10, windowMs: 15 * 60 * 1000, blockMs: 10 * 60 * 1000 });
   const registerLimiter = createRateLimiter({ maxAttempts: 12, windowMs: 15 * 60 * 1000, blockMs: 10 * 60 * 1000 });
   const iceServers = buildIceServers();
@@ -1188,6 +1226,7 @@ export function createMessengerModule(options = {}) {
       }
     }
 
+    const activeCall = formatCallRoom(activeCallRooms.get(conv.id));
     if (conv.type === "group") {
       return {
         id: conv.id,
@@ -1202,6 +1241,7 @@ export function createMessengerModule(options = {}) {
         pinned,
         muted,
         pinnedMessage,
+        activeCall,
         unread,
         online: conv.memberIds.some((id) => id !== viewerId && isUserOnline(id)),
         lastPreview,
@@ -1225,6 +1265,7 @@ export function createMessengerModule(options = {}) {
       pinned,
       muted,
       pinnedMessage,
+      activeCall,
       blockedByMe: Boolean(me && Array.isArray(me.blockedIds) && me.blockedIds.includes(peerId)),
       unread,
       online: Boolean(peer && peer.online),
@@ -1703,10 +1744,16 @@ export function createMessengerModule(options = {}) {
       me.lastSeenAt = Date.now();
       broadcastToAllOnline("presence", { userId: me.id, online: true });
 
-      // Se alguém estiver ligando para este usuário há <45s, exibe a tela cheia imediatamente!
+      // Se alguém estiver ligando para este usuário há <45s, entrega convite + candidatos ICE pendentes!
       const pending = pendingCalls.get(me.id);
       if (pending && Date.now() - pending.createdAt < 45000) {
         res.write(`event: call\ndata: ${JSON.stringify(pending)}\n\n`);
+        const iceList = pendingCallIce.get(me.id) || [];
+        for (const item of iceList) {
+          if (Date.now() - item.ts < 45000) {
+            res.write(`event: call\ndata: ${JSON.stringify(item.payload)}\n\n`);
+          }
+        }
       }
 
       req.on("close", () => {
@@ -2674,7 +2721,174 @@ export function createMessengerModule(options = {}) {
       }
     }
 
-    // Sinalização WebRTC Voz & Vídeo (1-a-1 entre quaisquer dois usuários): POST /messenger/api/call/signal
+    // Salas de Chamada Multi-Usuários (Voz e Vídeo em Grupo ou 1-a-1):
+    // POST /messenger/api/conversations/<convId>/call/join  e  /call/leave
+    const callRoomMatch = /^\/messenger\/api\/conversations\/([A-Za-z0-9_-]{4,32})\/call\/(join|leave)$/.exec(pathname);
+    if (callRoomMatch && method === "POST") {
+      const conv = conversations.get(callRoomMatch[1]);
+      const act = callRoomMatch[2];
+      if (!conv || !conv.memberIds.includes(me.id)) {
+        sendJson(res, 404, { ok: false, error: "Conversa não encontrada." }, respHeaders);
+        return true;
+      }
+      if (conv.type === "dm") {
+        const peerId = conv.memberIds.find((id) => id !== me.id);
+        if (peerId && isBlockedBetween(me.id, peerId)) {
+          sendJson(res, 403, { ok: false, error: "Contato bloqueado." }, respHeaders);
+          return true;
+        }
+      }
+      let body = {};
+      try {
+        body = await readJsonBody(req, 4096);
+      } catch {
+        body = {};
+      }
+      const reqCallType = body.callType === "video" ? "video" : "audio";
+      const myAvatar = me.hasPhoto ? `/messenger/img/user/${me.id}?v=${me.lastPhotoAt || 1}` : "";
+
+      if (act === "join") {
+        let room = activeCallRooms.get(conv.id);
+        const isNewRoom = !room || room.participants.size === 0;
+        const now = Date.now();
+        if (isNewRoom) {
+          room = {
+            convId: conv.id,
+            callType: reqCallType,
+            startedBy: me.id,
+            startedAt: now,
+            participants: new Map(),
+          };
+          activeCallRooms.set(conv.id, room);
+        } else if (reqCallType === "video") {
+          room.callType = "video";
+        }
+
+        const existingParticipants = [...room.participants.values()]
+          .filter((p) => p.userId !== me.id)
+          .map((p) => ({
+            id: p.userId,
+            name: p.name,
+            avatarUrl: p.avatarUrl,
+            callType: p.callType || room.callType,
+          }));
+
+        room.participants.set(me.id, {
+          userId: me.id,
+          name: me.name,
+          avatarUrl: myAvatar,
+          callType: reqCallType,
+          joinedAt: now,
+        });
+
+        // Se iniciou uma nova chamada, toca em todos os outros membros + envia Push + registra histórico!
+        if (isNewRoom) {
+          const convTitle = conv.type === "group" ? conv.name : me.name;
+          const convAvatar = conv.type === "group" && conv.hasPhoto ? `/messenger/img/group/${conv.id}?v=${conv.lastPhotoAt || 1}` : myAvatar;
+          for (const uid of conv.memberIds) {
+            if (uid === me.id) continue;
+            const ringPayload = {
+              type: "room_ring",
+              convId: conv.id,
+              convType: conv.type,
+              fromUserId: me.id,
+              callerName: conv.type === "group" ? `${conv.name} (${me.name})` : me.name,
+              callerAvatarUrl: convAvatar,
+              callType: reqCallType,
+              createdAt: now,
+            };
+            pendingCalls.set(uid, ringPayload);
+            sendUserSse(uid, "call", ringPayload);
+            pushToUser(
+              uid,
+              `${reqCallType === "video" ? "📹 Chamada de vídeo" : "📞 Ligação de voz"} · ${convTitle}`,
+              conv.type === "group" ? `${me.name} iniciou uma chamada em grupo — toque para entrar` : `Toque para atender ${me.name} no Natal Chat`,
+              `call-${conv.id}`,
+              req
+            ).catch(() => {});
+            if (conv.type === "dm") {
+              callHistory.push({
+                id: `call_${crypto.randomBytes(5).toString("hex")}`,
+                fromUserId: me.id,
+                toUserId: uid,
+                convId: conv.id,
+                callType: reqCallType,
+                status: "missed",
+                createdAt: now,
+              });
+              if (callHistory.length > 120) callHistory = callHistory.slice(-120);
+            }
+          }
+          conv.messages.push({
+            id: crypto.randomBytes(6).toString("hex"),
+            senderId: "system",
+            text: `${reqCallType === "video" ? "📹 Chamada de vídeo" : "📞 Ligação de voz"} iniciada por ${me.name}`,
+            createdAt: now,
+            timeUtc: new Date(now).toISOString().slice(11, 16) + " UTC",
+            seenBy: [me.id],
+            reactions: {},
+          });
+          conv.updatedAt = now;
+          persistState();
+        } else {
+          // Marca como atendida no histórico DM se o outro entrou!
+          pendingCalls.delete(me.id);
+          if (conv.type === "dm") {
+            const recent = [...callHistory].reverse().find((c) => c.convId === conv.id && Date.now() - c.createdAt < 180000);
+            if (recent) {
+              recent.status = "answered";
+              persistState();
+            }
+          }
+        }
+
+        const roomSummary = formatCallRoom(room);
+        broadcastToUsers(conv.memberIds, "conv_update", { convId: conv.id, reason: "call_room_update", activeCall: roomSummary });
+        sendJson(res, 200, { ok: true, room: roomSummary, existingParticipants }, respHeaders);
+        return true;
+      }
+
+      if (act === "leave") {
+        const room = activeCallRooms.get(conv.id);
+        pendingCalls.delete(me.id);
+        pendingCallIce.delete(me.id);
+        if (room) {
+          room.participants.delete(me.id);
+          for (const otherId of room.participants.keys()) {
+            sendUserSse(otherId, "call", { type: "peer_left", convId: conv.id, fromUserId: me.id, callerName: me.name });
+          }
+          if (room.participants.size === 0) {
+            activeCallRooms.delete(conv.id);
+            // Limpa ring pendente dos outros membros da conversa
+            for (const uid of conv.memberIds) {
+              const p = pendingCalls.get(uid);
+              if (p && p.convId === conv.id) {
+                pendingCalls.delete(uid);
+                pendingCallIce.delete(uid);
+                sendUserSse(uid, "call", { type: "room_ended", convId: conv.id, fromUserId: me.id });
+              }
+            }
+            const now = Date.now();
+            conv.messages.push({
+              id: crypto.randomBytes(6).toString("hex"),
+              senderId: "system",
+              text: "Chamada encerrada",
+              createdAt: now,
+              timeUtc: new Date(now).toISOString().slice(11, 16) + " UTC",
+              seenBy: [me.id],
+              reactions: {},
+            });
+            conv.updatedAt = now;
+            persistState();
+          }
+        }
+        broadcastToUsers(conv.memberIds, "conv_update", { convId: conv.id, reason: "call_room_update", activeCall: formatCallRoom(activeCallRooms.get(conv.id)) });
+        sendJson(res, 200, { ok: true }, respHeaders);
+        return true;
+      }
+    }
+
+    // Sinalização WebRTC Voz & Vídeo (1-a-1 e Multi-Usuários): POST /messenger/api/call/signal
     if (pathname === "/messenger/api/call/signal" && method === "POST") {
       let sig;
       try {
@@ -2687,6 +2901,7 @@ export function createMessengerModule(options = {}) {
       const convId = String(sig.convId || "").trim();
       const sigType = String(sig.type || "").trim();
       const callType = sig.callType === "video" ? "video" : "audio";
+      const roomMode = Boolean(sig.roomMode);
       if (!targetUserId || !users.has(targetUserId) || !["offer", "answer", "ice", "reject", "hangup", "busy"].includes(sigType)) {
         sendJson(res, 400, { ok: false }, respHeaders);
         return true;
@@ -2698,6 +2913,7 @@ export function createMessengerModule(options = {}) {
 
       const payload = {
         convId,
+        roomMode,
         fromUserId: me.id,
         callerName: me.name,
         callerHandle: me.handle,
@@ -2709,63 +2925,57 @@ export function createMessengerModule(options = {}) {
         createdAt: Date.now(),
       };
 
-      if (sigType === "offer") {
-        pendingCalls.set(targetUserId, payload);
-        callHistory.push({
-          id: `call_${crypto.randomBytes(5).toString("hex")}`,
-          fromUserId: me.id,
-          toUserId: targetUserId,
-          convId,
-          callType,
-          status: "missed",
-          createdAt: Date.now(),
-        });
-        if (callHistory.length > 120) callHistory = callHistory.slice(-120);
-        persistState();
-        pushToUser(
-          targetUserId,
-          `${callType === "video" ? "📹 Chamada de vídeo" : "📞 Ligação de voz"} · ${me.name}`,
-          `Toque para atender ${me.name} no Natal Chat`,
-          `call-${me.id}`,
-          req
-        ).catch(() => {});
-      } else if (["answer", "reject", "hangup", "busy"].includes(sigType)) {
-        pendingCalls.delete(targetUserId);
-        pendingCalls.delete(me.id);
-        const recentCall = [...callHistory]
-          .reverse()
-          .find(
-            (c) =>
-              ((c.fromUserId === me.id && c.toUserId === targetUserId) ||
-                (c.fromUserId === targetUserId && c.toUserId === me.id)) &&
-              Date.now() - c.createdAt < 180000
-          );
-        if (recentCall && (sigType === "answer" || sigType === "reject")) {
-          recentCall.status = sigType === "answer" ? "answered" : "rejected";
-          persistState();
-        }
+      if (sigType === "ice" && payload.candidate) {
+        const list = pendingCallIce.get(targetUserId) || [];
+        list.push({ payload, ts: Date.now() });
+        pendingCallIce.set(targetUserId, list.slice(-40));
       }
 
-      const conv = convId ? conversations.get(convId) : null;
-      if (conv && conv.memberIds.includes(me.id)) {
-        const now = Date.now();
-        let sysText = "";
-        if (sigType === "offer") sysText = `${callType === "video" ? "📹 Chamada de vídeo" : "📞 Ligação de voz"} iniciada por ${me.name}`;
-        else if (sigType === "hangup") sysText = "Ligação encerrada";
-        else if (sigType === "reject") sysText = "📵 Ligação recusada";
-        if (sysText) {
-          conv.messages.push({
-            id: crypto.randomBytes(6).toString("hex"),
-            senderId: "system",
-            text: sysText,
-            createdAt: now,
-            timeUtc: new Date(now).toISOString().slice(11, 16) + " UTC",
-            seenBy: [me.id],
-            reactions: {},
+      if (!roomMode) {
+        if (sigType === "offer") {
+          pendingCalls.set(targetUserId, payload);
+          pendingCallIce.delete(targetUserId);
+          callHistory.push({
+            id: `call_${crypto.randomBytes(5).toString("hex")}`,
+            fromUserId: me.id,
+            toUserId: targetUserId,
+            convId,
+            callType,
+            status: "missed",
+            createdAt: Date.now(),
           });
-          conv.updatedAt = now;
+          if (callHistory.length > 120) callHistory = callHistory.slice(-120);
           persistState();
-          broadcastToUsers(conv.memberIds, "conv_update", { convId: conv.id, reason: "call_log" });
+          pushToUser(
+            targetUserId,
+            `${callType === "video" ? "📹 Chamada de vídeo" : "📞 Ligação de voz"} · ${me.name}`,
+            `Toque para atender ${me.name} no Natal Chat`,
+            `call-${me.id}`,
+            req
+          ).catch(() => {});
+        } else if (["answer", "reject", "hangup", "busy"].includes(sigType)) {
+          pendingCalls.delete(targetUserId);
+          pendingCalls.delete(me.id);
+          pendingCallIce.delete(targetUserId);
+          const recentCall = [...callHistory]
+            .reverse()
+            .find(
+              (c) =>
+                ((c.fromUserId === me.id && c.toUserId === targetUserId) ||
+                  (c.fromUserId === targetUserId && c.toUserId === me.id)) &&
+                Date.now() - c.createdAt < 180000
+            );
+          if (recentCall && (sigType === "answer" || sigType === "reject")) {
+            recentCall.status = sigType === "answer" ? "answered" : "rejected";
+            persistState();
+          }
+        }
+      } else if (sigType === "reject") {
+        pendingCalls.delete(me.id);
+        const recent = [...callHistory].reverse().find((c) => c.convId === convId && Date.now() - c.createdAt < 180000);
+        if (recent) {
+          recent.status = "rejected";
+          persistState();
         }
       }
 
