@@ -241,15 +241,19 @@ function renderMessengerHtml(inviteCode = "") {
           </span>
         </button>
         <div class="wa-icon-actions">
+          <button class="wa-icon-btn" type="button" data-open-starred title="Mensagens favoritas">⭐</button>
           <button class="wa-icon-btn" type="button" data-open-new-chat title="Nova conversa / Contatos">💬</button>
           <button class="wa-icon-btn" type="button" data-open-new-group title="Novo grupo">👥</button>
           <button class="wa-icon-btn" type="button" data-open-my-profile title="Configurações e Perfil">⚙️</button>
         </div>
       </header>
 
-      <nav class="wa-nav-tabs" aria-label="Navegação principal">
+      <div class="wa-conn-banner" data-conn-banner hidden>Reconectando em tempo real...</div>
+
+      <nav class="wa-nav-tabs wa-nav-tabs-4" aria-label="Navegação principal">
         <button class="wa-nav-tab active" type="button" data-side-tab="chats">Conversas <span class="wa-badge-count" data-total-unread hidden>0</span></button>
         <button class="wa-nav-tab" type="button" data-side-tab="status">Status</button>
+        <button class="wa-nav-tab" type="button" data-side-tab="calls">Ligações</button>
         <button class="wa-nav-tab" type="button" data-side-tab="contacts">Pessoas</button>
       </nav>
 
@@ -257,8 +261,14 @@ function renderMessengerHtml(inviteCode = "") {
         <input type="search" placeholder="🔍 Pesquisar conversas ou @usuário..." data-side-search>
       </div>
 
-      <!-- Lista de Conversas -->
+      <!-- Lista de Conversas + Filtros WhatsApp -->
       <div class="wa-side-pane" data-pane="chats">
+        <div class="wa-filter-chips" role="tablist" aria-label="Filtrar conversas">
+          <button class="wa-chip active" type="button" data-conv-filter="all">Todas</button>
+          <button class="wa-chip" type="button" data-conv-filter="unread">Não lidas</button>
+          <button class="wa-chip" type="button" data-conv-filter="groups">Grupos</button>
+          <button class="wa-chip" type="button" data-conv-filter="pinned">Fixadas</button>
+        </div>
         <div class="wa-conv-list" data-conv-list></div>
       </div>
 
@@ -277,12 +287,28 @@ function renderMessengerHtml(inviteCode = "") {
         </div>
       </div>
 
+      <!-- Aba Ligações (Histórico de Voz e Vídeo) -->
+      <div class="wa-side-pane" data-pane="calls" hidden>
+        <div class="wa-section-label">Histórico de chamadas</div>
+        <div class="wa-calls-list" data-calls-list></div>
+      </div>
+
       <!-- Aba Pessoas / Diretório -->
       <div class="wa-side-pane" data-pane="contacts" hidden>
         <div class="wa-contacts-actions">
           <button class="wa-btn wa-btn-primary wa-btn-sm wa-btn-full" type="button" data-open-new-group>+ Criar novo grupo</button>
+          <button class="wa-btn wa-btn-sm wa-btn-full" type="button" data-copy-app-link>🔗 Copiar link para convidar amigos</button>
         </div>
         <div class="wa-people-list" data-people-list></div>
+      </div>
+
+      <!-- Painel Deslizável: Mensagens Favoritas -->
+      <div class="wa-drawer" data-starred-drawer hidden>
+        <header class="wa-drawer-head">
+          <button class="wa-icon-btn" type="button" data-close-drawer="starred">←</button>
+          <h2>⭐ Mensagens favoritas</h2>
+        </header>
+        <div class="wa-drawer-body" data-starred-list></div>
       </div>
 
       <!-- Painel Deslizável: Meu Perfil (Estilo WhatsApp real!) -->
@@ -370,6 +396,7 @@ function renderMessengerHtml(inviteCode = "") {
             <button class="wa-icon-btn wa-call-trigger" type="button" data-start-call="audio" title="Ligação de voz">📞</button>
             <button class="wa-icon-btn wa-call-trigger" type="button" data-start-call="video" title="Chamada de vídeo em tela cheia">📹</button>
             <button class="wa-icon-btn" type="button" data-toggle-msg-search title="Buscar na conversa">🔍</button>
+            <button class="wa-icon-btn" type="button" data-mute-conv title="Silenciar ou ativar notificações desta conversa">🔔</button>
             <button class="wa-icon-btn" type="button" data-pin-conv title="Fixar conversa">📌</button>
             <button class="wa-icon-btn" type="button" data-open-conv-info title="Dados do contato / grupo">ℹ️</button>
           </div>
@@ -380,7 +407,10 @@ function renderMessengerHtml(inviteCode = "") {
           <button class="wa-icon-btn" type="button" data-toggle-msg-search>×</button>
         </div>
 
-        <div class="wa-messages-area" data-messages-area></div>
+        <div class="wa-messages-wrap">
+          <div class="wa-messages-area" data-messages-area></div>
+          <button class="wa-scroll-down" type="button" data-scroll-bottom hidden title="Ir para o final">↓</button>
+        </div>
 
         <div class="wa-typing-bar" data-typing-bar hidden>
           <span class="wa-typing-dots"><span></span><span></span><span></span></span>
@@ -390,13 +420,21 @@ function renderMessengerHtml(inviteCode = "") {
         <div class="wa-emoji-strip" data-emoji-strip hidden>
           <button type="button" data-insert-emoji="😀">😀</button>
           <button type="button" data-insert-emoji="😂">😂</button>
+          <button type="button" data-insert-emoji="🤣">🤣</button>
           <button type="button" data-insert-emoji="😍">😍</button>
+          <button type="button" data-insert-emoji="😘">😘</button>
+          <button type="button" data-insert-emoji="😎">😎</button>
+          <button type="button" data-insert-emoji="🥳">🥳</button>
           <button type="button" data-insert-emoji="🔥">🔥</button>
           <button type="button" data-insert-emoji="🙏">🙏</button>
+          <button type="button" data-insert-emoji="👏">👏</button>
           <button type="button" data-insert-emoji="❤️">❤️</button>
           <button type="button" data-insert-emoji="👍">👍</button>
+          <button type="button" data-insert-emoji="💯">💯</button>
           <button type="button" data-insert-emoji="🎉">🎉</button>
           <button type="button" data-insert-emoji="✅">✅</button>
+          <button type="button" data-insert-emoji="🙌">🙌</button>
+          <button type="button" data-insert-emoji="👀">👀</button>
           <button type="button" data-insert-emoji="🎄">🎄</button>
         </div>
 
@@ -409,7 +447,10 @@ function renderMessengerHtml(inviteCode = "") {
         </div>
 
         <div class="wa-attach-bar" data-photo-bar hidden>
-          <span data-photo-bar-label>Foto pronta (sem EXIF)</span>
+          <div class="wa-photo-bar-left">
+            <img class="wa-photo-thumb" data-photo-thumb src="" alt="Prévia">
+            <span data-photo-bar-label>Foto pronta — digite uma legenda opcional e envie</span>
+          </div>
           <button class="wa-btn wa-btn-sm" type="button" data-photo-clear>Remover</button>
         </div>
 
@@ -423,11 +464,15 @@ function renderMessengerHtml(inviteCode = "") {
 
         <form class="wa-composer" data-composer-form>
           <button class="wa-icon-btn" type="button" data-toggle-emoji title="Emojis">😊</button>
-          <label class="wa-icon-btn" title="Enviar foto">
-            📷
+          <label class="wa-icon-btn" title="Escolher foto da galeria">
+            🖼️
             <input type="file" accept="image/jpeg,image/png,image/webp" data-msg-photo-file hidden>
           </label>
-          <input class="wa-composer-input" type="text" maxlength="800" autocomplete="off" placeholder="Mensagem" data-msg-input>
+          <label class="wa-icon-btn" title="Tirar foto com a câmera">
+            📸
+            <input type="file" accept="image/*" capture="environment" data-msg-cam-file hidden>
+          </label>
+          <textarea class="wa-composer-input wa-composer-textarea" rows="1" maxlength="800" placeholder="Mensagem" data-msg-input></textarea>
           <button class="wa-icon-btn wa-mic-btn" type="button" data-voice-btn title="Gravar mensagem de voz">🎤</button>
           <button class="wa-send-btn" type="submit" title="Enviar">➤</button>
         </form>
@@ -442,6 +487,17 @@ function renderMessengerHtml(inviteCode = "") {
         <div class="wa-drawer-body" data-info-body></div>
       </aside>
     </main>
+  </div>
+
+  <!-- Modal: Encaminhar Mensagem -->
+  <div class="wa-modal-backdrop" data-forward-modal hidden>
+    <div class="wa-modal-card">
+      <header class="wa-modal-head">
+        <h3>↪️ Encaminhar mensagem para...</h3>
+        <button class="wa-icon-btn" type="button" data-close-modal="forward">×</button>
+      </header>
+      <div class="wa-forward-list" data-forward-list></div>
+    </div>
   </div>
 
   <!-- Modal: Novo Grupo -->
@@ -615,6 +671,7 @@ export function createMessengerModule(options = {}) {
   const mediaCache = new Map(); // mediaKey -> { contentType, buffer }
   const userSseClients = new Map(); // userId -> Set<res>
   const pendingCalls = new Map(); // targetUserId -> callPayload
+  let callHistory = []; // últimos 120 registros de chamadas
 
   function persistState() {
     const now = Date.now();
@@ -627,37 +684,54 @@ export function createMessengerModule(options = {}) {
         photoData: u.photoData || "",
         passHash: u.passHash,
         pinnedConvs: u.pinnedConvs || [],
+        mutedConvs: u.mutedConvs || [],
+        starredMsgs: (u.starredMsgs || []).slice(-100),
         pushSubs: u.pushSubs || [],
         lastSeenAt: u.lastSeenAt || now,
         createdAt: u.createdAt || now,
       })),
       sessions: [...sessions.entries()].slice(-500),
-      conversations: [...conversations.values()].map((c) => ({
-        id: c.id,
-        type: c.type,
-        name: c.name || "",
-        description: c.description || "",
-        photoData: c.photoData || "",
-        inviteCode: c.inviteCode || "",
-        adminIds: c.adminIds || [],
-        memberIds: c.memberIds || [],
-        createdAt: c.createdAt || now,
-        updatedAt: c.updatedAt || now,
-        messages: (c.messages || []).slice(-MAX_MSGS_PER_CONV).map((m) => ({
-          id: m.id,
-          senderId: m.senderId,
-          text: m.text || "",
-          deleted: Boolean(m.deleted),
-          edited: Boolean(m.edited),
-          replyTo: m.replyTo || null,
-          reactions: m.reactions || {},
-          seenBy: m.seenBy || [],
-          imageId: m.imageId || "",
-          audioId: m.audioId || "",
-          createdAt: m.createdAt || now,
-          timeUtc: m.timeUtc || "",
-        })),
-      })),
+      callHistory: callHistory.slice(-120),
+      conversations: [...conversations.values()].map((c) => {
+        const recentMsgs = (c.messages || []).slice(-MAX_MSGS_PER_CONV);
+        // Preserva fotos (até as 25 mais recentes por conversa) para sobreviver a reinícios
+        let keptPhotos = 0;
+        const revKept = new Set();
+        for (let i = recentMsgs.length - 1; i >= 0 && keptPhotos < 25; i--) {
+          if (recentMsgs[i].imageData && !recentMsgs[i].deleted) {
+            revKept.add(recentMsgs[i].id);
+            keptPhotos++;
+          }
+        }
+        return {
+          id: c.id,
+          type: c.type,
+          name: c.name || "",
+          description: c.description || "",
+          photoData: c.photoData || "",
+          inviteCode: c.inviteCode || "",
+          adminIds: c.adminIds || [],
+          memberIds: c.memberIds || [],
+          createdAt: c.createdAt || now,
+          updatedAt: c.updatedAt || now,
+          messages: recentMsgs.map((m) => ({
+            id: m.id,
+            senderId: m.senderId,
+            text: m.text || "",
+            deleted: Boolean(m.deleted),
+            edited: Boolean(m.edited),
+            forwarded: Boolean(m.forwarded),
+            replyTo: m.replyTo || null,
+            reactions: m.reactions || {},
+            seenBy: m.seenBy || [],
+            imageId: m.imageId || "",
+            imageData: revKept.has(m.id) ? m.imageData || "" : "",
+            audioId: m.audioId || "",
+            createdAt: m.createdAt || now,
+            timeUtc: m.timeUtc || "",
+          })),
+        };
+      }),
       statuses: [...statuses.values()]
         .filter((s) => now < s.expiresAt)
         .map((s) => ({
@@ -682,6 +756,9 @@ export function createMessengerModule(options = {}) {
   function hydrateFromState(state) {
     if (!state || typeof state !== "object") return;
     const now = Date.now();
+    if (Array.isArray(state.callHistory) && callHistory.length === 0) {
+      callHistory = state.callHistory.slice(-120);
+    }
     if (Array.isArray(state.users)) {
       for (const raw of state.users) {
         if (!raw || !raw.id || !raw.handle || users.has(raw.id)) continue;
@@ -696,6 +773,8 @@ export function createMessengerModule(options = {}) {
           hasPhoto: Boolean(decoded),
           passHash: raw.passHash,
           pinnedConvs: Array.isArray(raw.pinnedConvs) ? raw.pinnedConvs : [],
+          mutedConvs: Array.isArray(raw.mutedConvs) ? raw.mutedConvs : [],
+          starredMsgs: Array.isArray(raw.starredMsgs) ? raw.starredMsgs : [],
           pushSubs: Array.isArray(raw.pushSubs) ? raw.pushSubs : [],
           lastSeenAt: Number(raw.lastSeenAt || now),
           createdAt: Number(raw.createdAt || now),
@@ -715,6 +794,13 @@ export function createMessengerModule(options = {}) {
         if (!raw || !raw.id || conversations.has(raw.id)) continue;
         const decoded = raw.photoData ? decodeValidatedImage(raw.photoData) : null;
         if (decoded) mediaCache.set(`group:${raw.id}`, decoded);
+        const restoredMsgs = (Array.isArray(raw.messages) ? raw.messages.slice(-MAX_MSGS_PER_CONV) : []).map((m) => {
+          if (m && m.imageId && m.imageData && !m.deleted) {
+            const imgDec = decodeValidatedImage(m.imageData);
+            if (imgDec) mediaCache.set(`msg:${raw.id}:${m.imageId}`, imgDec);
+          }
+          return m;
+        });
         conversations.set(raw.id, {
           id: raw.id,
           type: raw.type === "group" ? "group" : "dm",
@@ -725,7 +811,7 @@ export function createMessengerModule(options = {}) {
           inviteCode: raw.inviteCode || "",
           adminIds: Array.isArray(raw.adminIds) ? raw.adminIds : [],
           memberIds: Array.isArray(raw.memberIds) ? raw.memberIds : [],
-          messages: Array.isArray(raw.messages) ? raw.messages.slice(-MAX_MSGS_PER_CONV) : [],
+          messages: restoredMsgs,
           createdAt: Number(raw.createdAt || now),
           updatedAt: Number(raw.updatedAt || now),
         });
@@ -834,6 +920,7 @@ export function createMessengerModule(options = {}) {
   function formatConversationSummary(conv, viewerId) {
     const me = users.get(viewerId);
     const pinned = Boolean(me && Array.isArray(me.pinnedConvs) && me.pinnedConvs.includes(conv.id));
+    const muted = Boolean(me && Array.isArray(me.mutedConvs) && me.mutedConvs.includes(conv.id));
     const lastMsg = conv.messages[conv.messages.length - 1] || null;
     let unread = 0;
     for (const m of conv.messages) {
@@ -861,10 +948,12 @@ export function createMessengerModule(options = {}) {
         adminIds: conv.adminIds,
         members: conv.memberIds.map((id) => formatPublicUser(users.get(id))).filter(Boolean),
         pinned,
+        muted,
         unread,
         online: conv.memberIds.some((id) => id !== viewerId && isUserOnline(id)),
         lastPreview,
         lastTime: lastMsg ? lastMsg.timeUtc : "",
+        lastTimestamp: lastMsg ? lastMsg.createdAt || conv.updatedAt : conv.updatedAt,
         updatedAt: conv.updatedAt,
       };
     }
@@ -881,16 +970,20 @@ export function createMessengerModule(options = {}) {
       description: peer ? peer.bio : "",
       avatarUrl: peer ? peer.avatarUrl : "",
       pinned,
+      muted,
       unread,
       online: Boolean(peer && peer.online),
       lastSeenAt: peer ? peer.lastSeenAt : 0,
       lastPreview,
       lastTime: lastMsg ? lastMsg.timeUtc : "",
+      lastTimestamp: lastMsg ? lastMsg.createdAt || conv.updatedAt : conv.updatedAt,
       updatedAt: conv.updatedAt,
     };
   }
 
   function formatMessagesForViewer(conv, viewerId) {
+    const me = users.get(viewerId);
+    const starSet = new Set((me?.starredMsgs || []).map((s) => `${s.convId}:${s.msgId}`));
     return conv.messages.map((m) => {
       const senderUser = m.senderId !== "system" ? users.get(m.senderId) : null;
       const otherMembers = conv.memberIds.filter((id) => id !== m.senderId);
@@ -906,6 +999,8 @@ export function createMessengerModule(options = {}) {
         text: m.deleted ? "" : m.text || "",
         deleted: Boolean(m.deleted),
         edited: Boolean(m.edited),
+        forwarded: Boolean(m.forwarded),
+        starred: starSet.has(`${conv.id}:${m.id}`),
         replyTo: m.replyTo || null,
         reactions: m.reactions || {},
         seen: seenByAll || seenCount > 0,
@@ -915,6 +1010,50 @@ export function createMessengerModule(options = {}) {
         createdAt: m.createdAt || 0,
       };
     });
+  }
+
+  function buildStarredListForUser(viewer) {
+    const out = [];
+    for (const entry of viewer.starredMsgs || []) {
+      const conv = conversations.get(entry.convId);
+      if (!conv || !conv.memberIds.includes(viewer.id)) continue;
+      const msg = conv.messages.find((m) => m.id === entry.msgId && !m.deleted);
+      if (!msg) continue;
+      const senderUser = users.get(msg.senderId);
+      const summary = formatConversationSummary(conv, viewer.id);
+      out.push({
+        convId: conv.id,
+        convTitle: summary.title,
+        msgId: msg.id,
+        senderName: senderUser ? senderUser.name : "Usuário",
+        text: msg.text || (msg.audioId ? "🎤 Mensagem de áudio" : "📷 Foto"),
+        imageUrl: msg.imageId && mediaCache.has(`msg:${conv.id}:${msg.imageId}`) ? `/messenger/media/${conv.id}/${msg.imageId}` : "",
+        createdAt: msg.createdAt || 0,
+      });
+    }
+    return out.reverse();
+  }
+
+  function buildCallHistoryForUser(viewerId) {
+    return callHistory
+      .filter((c) => c.fromUserId === viewerId || c.toUserId === viewerId)
+      .slice(-50)
+      .reverse()
+      .map((c) => {
+        const outgoing = c.fromUserId === viewerId;
+        const peerId = outgoing ? c.toUserId : c.fromUserId;
+        const peer = formatPublicUser(users.get(peerId));
+        return {
+          id: c.id,
+          convId: c.convId || "",
+          peerId,
+          peer,
+          outgoing,
+          callType: c.callType,
+          status: c.status,
+          createdAt: c.createdAt,
+        };
+      });
   }
 
   function markConvSeen(conv, viewerId) {
@@ -1152,6 +1291,8 @@ export function createMessengerModule(options = {}) {
         lastPhotoAt: Date.now(),
         passHash: hashPassword(password),
         pinnedConvs: [],
+        mutedConvs: [],
+        starredMsgs: [],
         pushSubs: [],
         lastSeenAt: Date.now(),
         createdAt: Date.now(),
@@ -1278,6 +1419,8 @@ export function createMessengerModule(options = {}) {
           conversations: myConvs,
           people,
           statuses: listActiveStatuses(),
+          starredMessages: buildStarredListForUser(me),
+          callHistory: buildCallHistoryForUser(me.id),
         },
         respHeaders
       );
@@ -1478,8 +1621,8 @@ export function createMessengerModule(options = {}) {
       return true;
     }
 
-    // Ações de grupo: atualizar, adicionar membro, sair
-    const grpActionMatch = /^\/messenger\/api\/groups\/([A-Za-z0-9_-]{4,32})\/(update|add|leave)$/.exec(pathname);
+    // Ações de grupo: atualizar, adicionar membro, remover membro, promover admin, sair
+    const grpActionMatch = /^\/messenger\/api\/groups\/([A-Za-z0-9_-]{4,32})\/(update|add|remove|promote|leave)$/.exec(pathname);
     if (grpActionMatch && method === "POST") {
       const conv = conversations.get(grpActionMatch[1]);
       const act = grpActionMatch[2];
@@ -1540,6 +1683,48 @@ export function createMessengerModule(options = {}) {
         sendJson(res, 200, { ok: true, conversation: formatConversationSummary(conv, me.id) }, respHeaders);
         return true;
       }
+      if (act === "remove") {
+        if (!conv.adminIds.includes(me.id)) {
+          sendJson(res, 403, { ok: false, error: "Apenas admins do grupo podem remover participantes." }, respHeaders);
+          return true;
+        }
+        const targetUid = String(body.userId || "").trim();
+        if (targetUid && targetUid !== me.id && conv.memberIds.includes(targetUid)) {
+          const prevMembers = [...conv.memberIds];
+          const targetUser = users.get(targetUid);
+          conv.memberIds = conv.memberIds.filter((id) => id !== targetUid);
+          conv.adminIds = conv.adminIds.filter((id) => id !== targetUid);
+          const now = Date.now();
+          conv.messages.push({
+            id: crypto.randomBytes(6).toString("hex"),
+            senderId: "system",
+            text: `${me.name} removeu ${targetUser ? targetUser.name : "um participante"}`,
+            createdAt: now,
+            timeUtc: new Date(now).toISOString().slice(11, 16) + " UTC",
+            seenBy: [me.id],
+            reactions: {},
+          });
+          conv.updatedAt = now;
+          persistState();
+          broadcastToUsers(prevMembers, "conv_update", { convId: conv.id, reason: "member_removed" });
+        }
+        sendJson(res, 200, { ok: true, conversation: formatConversationSummary(conv, me.id) }, respHeaders);
+        return true;
+      }
+      if (act === "promote") {
+        if (!conv.adminIds.includes(me.id)) {
+          sendJson(res, 403, { ok: false, error: "Apenas admins podem promover." }, respHeaders);
+          return true;
+        }
+        const targetUid = String(body.userId || "").trim();
+        if (targetUid && conv.memberIds.includes(targetUid) && !conv.adminIds.includes(targetUid)) {
+          conv.adminIds.push(targetUid);
+          persistState();
+          broadcastToUsers(conv.memberIds, "conv_update", { convId: conv.id, reason: "member_promoted" });
+        }
+        sendJson(res, 200, { ok: true, conversation: formatConversationSummary(conv, me.id) }, respHeaders);
+        return true;
+      }
       if (act === "leave") {
         const prevMembers = [...conv.memberIds];
         conv.memberIds = conv.memberIds.filter((id) => id !== me.id);
@@ -1568,8 +1753,8 @@ export function createMessengerModule(options = {}) {
       }
     }
 
-    // Conversa: mensagens, enviar, editar, apagar, reagir, fixar, digitando
-    const convApiMatch = /^\/messenger\/api\/conversations\/([A-Za-z0-9_-]{4,32})\/(messages|edit|delete|react|pin|typing)$/.exec(pathname);
+    // Conversa: mensagens, enviar, editar, apagar, reagir, fixar, silenciar, limpar, favoritar, encaminhar, digitando
+    const convApiMatch = /^\/messenger\/api\/conversations\/([A-Za-z0-9_-]{4,32})\/(messages|edit|delete|react|pin|mute|clear|star|forward|typing)$/.exec(pathname);
     if (convApiMatch) {
       const conv = conversations.get(convApiMatch[1]);
       const op = convApiMatch[2];
@@ -1603,11 +1788,13 @@ export function createMessengerModule(options = {}) {
         }
         const text = String(body.text || "").trim().slice(0, 800);
         let imageId = "";
+        let imageData = "";
         let audioId = "";
         if (body.imageData) {
           const dec = decodeValidatedImage(body.imageData);
           if (dec) {
             imageId = crypto.randomBytes(8).toString("hex");
+            imageData = dec.dataUrl;
             mediaCache.set(`msg:${conv.id}:${imageId}`, dec);
           }
         }
@@ -1640,11 +1827,13 @@ export function createMessengerModule(options = {}) {
           senderId: me.id,
           text,
           imageId,
+          imageData,
           audioId,
           replyTo,
           reactions: {},
           seenBy: [me.id],
           edited: false,
+          forwarded: false,
           deleted: false,
           createdAt: now,
           timeUtc: new Date(now).toISOString().slice(11, 16) + " UTC",
@@ -1663,7 +1852,9 @@ export function createMessengerModule(options = {}) {
             title: pushTitle,
             body: preview,
           });
-          if (uid !== me.id) {
+          const targetU = users.get(uid);
+          const isMuted = Boolean(targetU && Array.isArray(targetU.mutedConvs) && targetU.mutedConvs.includes(conv.id));
+          if (uid !== me.id && !isMuted) {
             pushToUser(uid, pushTitle, preview, `msg-${conv.id}`, req).catch(() => {});
           }
         }
@@ -1707,6 +1898,7 @@ export function createMessengerModule(options = {}) {
           if (msg.imageId) mediaCache.delete(`msg:${conv.id}:${msg.imageId}`);
           if (msg.audioId) mediaCache.delete(`msg:${conv.id}:${msg.audioId}`);
           msg.imageId = "";
+          msg.imageData = "";
           msg.audioId = "";
           persistState();
           broadcastToUsers(conv.memberIds, "conv_update", { convId: conv.id, reason: "deleted" });
@@ -1743,6 +1935,108 @@ export function createMessengerModule(options = {}) {
         me.pinnedConvs = [...set];
         persistState();
         sendJson(res, 200, { ok: true, pinned: set.has(conv.id) }, respHeaders);
+        return true;
+      }
+
+      if (op === "mute" && method === "POST") {
+        const set = new Set(me.mutedConvs || []);
+        if (set.has(conv.id)) set.delete(conv.id);
+        else set.add(conv.id);
+        me.mutedConvs = [...set];
+        persistState();
+        sendJson(res, 200, { ok: true, muted: set.has(conv.id) }, respHeaders);
+        return true;
+      }
+
+      if (op === "clear" && method === "POST") {
+        if (conv.type === "group" && !conv.adminIds.includes(me.id)) {
+          sendJson(res, 403, { ok: false, error: "Apenas admins podem limpar mensagens do grupo." }, respHeaders);
+          return true;
+        }
+        for (const m of conv.messages) {
+          if (m.imageId) mediaCache.delete(`msg:${conv.id}:${m.imageId}`);
+          if (m.audioId) mediaCache.delete(`msg:${conv.id}:${m.audioId}`);
+        }
+        conv.messages = [];
+        conv.updatedAt = Date.now();
+        persistState();
+        broadcastToUsers(conv.memberIds, "conv_update", { convId: conv.id, reason: "cleared" });
+        sendJson(res, 200, { ok: true, messages: [] }, respHeaders);
+        return true;
+      }
+
+      if (op === "star" && method === "POST") {
+        const msgId = String(body.msgId || "").trim();
+        const exists = conv.messages.some((m) => m.id === msgId && !m.deleted);
+        if (!exists) {
+          sendJson(res, 404, { ok: false }, respHeaders);
+          return true;
+        }
+        if (!Array.isArray(me.starredMsgs)) me.starredMsgs = [];
+        const idx = me.starredMsgs.findIndex((s) => s.convId === conv.id && s.msgId === msgId);
+        let starred = false;
+        if (idx >= 0) {
+          me.starredMsgs.splice(idx, 1);
+        } else {
+          me.starredMsgs.push({ convId: conv.id, msgId });
+          starred = true;
+        }
+        persistState();
+        sendJson(
+          res,
+          200,
+          { ok: true, starred, messages: formatMessagesForViewer(conv, me.id), starredMessages: buildStarredListForUser(me) },
+          respHeaders
+        );
+        return true;
+      }
+
+      if (op === "forward" && method === "POST") {
+        const msgId = String(body.msgId || "").trim();
+        const targetConv = conversations.get(String(body.targetConvId || "").trim());
+        const orig = conv.messages.find((m) => m.id === msgId && !m.deleted);
+        if (!orig || !targetConv || !targetConv.memberIds.includes(me.id)) {
+          sendJson(res, 404, { ok: false, error: "Destino ou mensagem inválida." }, respHeaders);
+          return true;
+        }
+        const now = Date.now();
+        let newImgId = "";
+        let newImgData = "";
+        if (orig.imageId && mediaCache.has(`msg:${conv.id}:${orig.imageId}`)) {
+          newImgId = crypto.randomBytes(8).toString("hex");
+          const origMedia = mediaCache.get(`msg:${conv.id}:${orig.imageId}`);
+          mediaCache.set(`msg:${targetConv.id}:${newImgId}`, origMedia);
+          newImgData = orig.imageData || origMedia.dataUrl || "";
+        }
+        const fwdMsg = {
+          id: crypto.randomBytes(6).toString("hex"),
+          senderId: me.id,
+          text: orig.text || "",
+          imageId: newImgId,
+          imageData: newImgData,
+          audioId: "",
+          replyTo: null,
+          reactions: {},
+          seenBy: [me.id],
+          edited: false,
+          forwarded: true,
+          deleted: false,
+          createdAt: now,
+          timeUtc: new Date(now).toISOString().slice(11, 16) + " UTC",
+        };
+        targetConv.messages.push(fwdMsg);
+        if (targetConv.messages.length > MAX_MSGS_PER_CONV) targetConv.messages.shift();
+        targetConv.updatedAt = now;
+        persistState();
+        const preview = fwdMsg.text ? fwdMsg.text.slice(0, 90) : "📷 Foto encaminhada";
+        const pushTitle = targetConv.type === "group" ? `${targetConv.name} · ${me.name}` : me.name;
+        for (const uid of targetConv.memberIds) {
+          sendUserSse(uid, "message", { convId: targetConv.id, senderId: me.id, title: pushTitle, body: preview });
+          const targetU = users.get(uid);
+          const isMuted = Boolean(targetU && Array.isArray(targetU.mutedConvs) && targetU.mutedConvs.includes(targetConv.id));
+          if (uid !== me.id && !isMuted) pushToUser(uid, pushTitle, preview, `msg-${targetConv.id}`, req).catch(() => {});
+        }
+        sendJson(res, 200, { ok: true, targetConvId: targetConv.id }, respHeaders);
         return true;
       }
 
@@ -1838,6 +2132,17 @@ export function createMessengerModule(options = {}) {
 
       if (sigType === "offer") {
         pendingCalls.set(targetUserId, payload);
+        callHistory.push({
+          id: `call_${crypto.randomBytes(5).toString("hex")}`,
+          fromUserId: me.id,
+          toUserId: targetUserId,
+          convId,
+          callType,
+          status: "missed",
+          createdAt: Date.now(),
+        });
+        if (callHistory.length > 120) callHistory = callHistory.slice(-120);
+        persistState();
         pushToUser(
           targetUserId,
           `${callType === "video" ? "📹 Chamada de vídeo" : "📞 Ligação de voz"} · ${me.name}`,
@@ -1848,6 +2153,18 @@ export function createMessengerModule(options = {}) {
       } else if (["answer", "reject", "hangup", "busy"].includes(sigType)) {
         pendingCalls.delete(targetUserId);
         pendingCalls.delete(me.id);
+        const recentCall = [...callHistory]
+          .reverse()
+          .find(
+            (c) =>
+              ((c.fromUserId === me.id && c.toUserId === targetUserId) ||
+                (c.fromUserId === targetUserId && c.toUserId === me.id)) &&
+              Date.now() - c.createdAt < 180000
+          );
+        if (recentCall && (sigType === "answer" || sigType === "reject")) {
+          recentCall.status = sigType === "answer" ? "answered" : "rejected";
+          persistState();
+        }
       }
 
       const conv = convId ? conversations.get(convId) : null;

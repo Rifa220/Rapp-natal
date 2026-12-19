@@ -78,6 +78,38 @@
     return `visto por último às ${hh}:${mm}`;
   }
 
+  function formatLocalTime(ts) {
+    if (!ts) return "";
+    const d = new Date(Number(ts));
+    if (Number.isNaN(d.getTime())) return "";
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  }
+
+  function formatDateLabel(ts) {
+    if (!ts) return "";
+    const d = new Date(Number(ts));
+    if (Number.isNaN(d.getTime())) return "";
+    const now = new Date();
+    const todayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+    const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const yestKey = `${yest.getFullYear()}-${yest.getMonth()}-${yest.getDate()}`;
+    const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+    if (key === todayKey) return "Hoje";
+    if (key === yestKey) return "Ontem";
+    return `${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")}/${d.getFullYear()}`;
+  }
+
+  function formatCallDateTime(ts) {
+    if (!ts) return "";
+    return `${formatDateLabel(ts)}, ${formatLocalTime(ts)}`;
+  }
+
+  function openLightbox(url) {
+    if (!url || !lightbox || !lightboxImg) return;
+    lightboxImg.src = url;
+    lightbox.hidden = false;
+  }
+
   function renderAvatarInner(name, url) {
     if (url) return `<img src="${esc(url)}" alt="${esc(name)}">`;
     return `<span>${esc(initialOf(name))}</span>`;
@@ -264,6 +296,10 @@
     conversations: [],
     people: [],
     statuses: [],
+    starredMessages: [],
+    callHistory: [],
+    convFilter: "all",
+    forwardMsgId: "",
     activeConvId: "",
     activeMessages: [],
     replyTo: null,
@@ -284,6 +320,15 @@
   const convListEl = $("[data-conv-list]");
   const peopleListEl = $("[data-people-list]");
   const statusListEl = $("[data-status-list]");
+  const callsListEl = $("[data-calls-list]");
+  const starredDrawer = $("[data-starred-drawer]");
+  const starredListEl = $("[data-starred-list]");
+  const forwardModal = $("[data-forward-modal]");
+  const forwardListEl = $("[data-forward-list]");
+  const connBanner = $("[data-conn-banner]");
+  const scrollDownBtn = $("[data-scroll-bottom]");
+  const muteConvBtn = $("[data-mute-conv]");
+  const pinConvBtn = $("[data-pin-conv]");
   const emptyStage = $("[data-empty-stage]");
   const chatView = $("[data-chat-view]");
   const messagesArea = $("[data-messages-area]");
@@ -433,34 +478,102 @@
     if (!convListEl) return;
     const q = state.searchText.trim().toLowerCase();
     const list = state.conversations.filter((c) => {
+      if (state.convFilter === "unread" && !(c.unread > 0)) return false;
+      if (state.convFilter === "groups" && c.type !== "group") return false;
+      if (state.convFilter === "pinned" && !c.pinned) return false;
       if (!q) return true;
       return `${c.title} ${c.subtitle} ${c.lastPreview}`.toLowerCase().includes(q);
     });
     if (list.length === 0) {
-      convListEl.innerHTML = `<div class="wa-empty-stage"><p>Nenhuma conversa ainda. Vá na aba <strong>Pessoas</strong> ou clique em 👥 para criar um grupo!</p></div>`;
+      const emptyMsg =
+        state.convFilter !== "all"
+          ? "Nenhuma conversa corresponde a este filtro."
+          : "Nenhuma conversa ainda. Vá na aba <strong>Pessoas</strong> ou clique em 👥 para criar um grupo!";
+      convListEl.innerHTML = `<div class="wa-empty-stage"><p>${emptyMsg}</p></div>`;
+      updateBadges();
       return;
     }
     convListEl.innerHTML = list
       .map((c) => {
         const activeCls = c.id === state.activeConvId ? " active" : "";
         const unreadHtml = c.unread > 0 ? `<span class="wa-badge-count">${c.unread}</span>` : "";
+        const muteHtml = c.muted ? `<span class="wa-muted-xs" title="Silenciada">🔕</span>` : "";
         const onlineDot = c.online ? `<span class="wa-online-dot" title="Online"></span>` : "";
+        const displayTime = formatLocalTime(c.lastTimestamp) || c.lastTime || "";
         return `<button class="wa-conv-item${activeCls}" type="button" data-select-conv="${esc(c.id)}">
           <span class="wa-avatar-circle">${renderAvatarInner(c.title, c.avatarUrl)}</span>
           <span class="wa-conv-info">
             <span class="wa-conv-top">
               <strong>${c.pinned ? "📌 " : ""}${c.type === "group" ? "👥 " : ""}${esc(c.title)}</strong>
-              <span class="wa-muted-xs">${esc(c.lastTime || "")}</span>
+              <span class="wa-muted-xs">${esc(displayTime)}</span>
             </span>
             <span class="wa-conv-bottom">
               <span class="wa-conv-preview">${esc(c.lastPreview)}</span>
-              <span class="wa-row-gap">${onlineDot}${unreadHtml}</span>
+              <span class="wa-row-gap">${muteHtml}${onlineDot}${unreadHtml}</span>
             </span>
           </span>
         </button>`;
       })
       .join("");
     updateBadges();
+  }
+
+  function renderCallHistory() {
+    if (!callsListEl) return;
+    if (!state.callHistory.length) {
+      callsListEl.innerHTML = `<div class="wa-empty-stage"><p>Nenhuma ligação registrada ainda. Abra uma conversa e toque em 📞 ou 📹 para ligar!</p></div>`;
+      return;
+    }
+    callsListEl.innerHTML = state.callHistory
+      .map((c) => {
+        const peerName = c.peer ? c.peer.name : "Contato";
+        const peerAvatar = c.peer ? c.peer.avatarUrl : "";
+        const isMissed = !c.outgoing && (c.status === "missed" || c.status === "rejected");
+        const dirText = c.outgoing
+          ? c.status === "answered"
+            ? "↗ Feita"
+            : c.status === "rejected"
+              ? "↗ Recusada"
+              : "↗ Não atendida"
+          : c.status === "answered"
+            ? "↙ Recebida"
+            : c.status === "rejected"
+              ? "↙ Recusada"
+              : "↙ Perdida";
+        const typeLabel = c.callType === "video" ? "Vídeo" : "Voz";
+        return `<div class="wa-call-log-row">
+          <span class="wa-avatar-circle">${renderAvatarInner(peerName, peerAvatar)}</span>
+          <span class="wa-conv-info">
+            <strong>${esc(peerName)}</strong>
+            <span class="wa-call-log-sub${isMissed ? " missed" : ""}">${esc(dirText)} · ${typeLabel} · ${esc(formatCallDateTime(c.createdAt))}</span>
+          </span>
+          <span class="wa-icon-actions">
+            <button class="wa-icon-btn" type="button" data-callback-peer="${esc(c.peerId)}" data-callback-type="audio" title="Ligar por voz">📞</button>
+            <button class="wa-icon-btn" type="button" data-callback-peer="${esc(c.peerId)}" data-callback-type="video" title="Ligar em vídeo">📹</button>
+          </span>
+        </div>`;
+      })
+      .join("");
+  }
+
+  function renderStarredDrawer() {
+    if (!starredListEl) return;
+    if (!state.starredMessages.length) {
+      starredListEl.innerHTML = `<div class="wa-empty-stage"><p>Toque em ⭐ em qualquer mensagem para salvá-la aqui como favorita.</p></div>`;
+      return;
+    }
+    starredListEl.innerHTML = state.starredMessages
+      .map(
+        (item) => `<button class="wa-starred-card" type="button" data-jump-starred="${esc(item.convId)}">
+          <div class="wa-starred-head">
+            <strong>${esc(item.convTitle)} · ${esc(item.senderName)}</strong>
+            <span class="wa-muted-xs">${esc(formatCallDateTime(item.createdAt))}</span>
+          </div>
+          ${item.imageUrl ? `<img class="wa-starred-img" src="${esc(item.imageUrl)}" alt="Foto favorita">` : ""}
+          <div class="wa-starred-text">${esc(item.text)}</div>
+        </button>`
+      )
+      .join("");
   }
 
   function renderPeopleList() {
@@ -552,6 +665,21 @@
     $$("[data-start-call]").forEach((b) => {
       b.hidden = conv.type !== "dm";
     });
+    if (muteConvBtn) {
+      muteConvBtn.textContent = conv.muted ? "🔕" : "🔔";
+      muteConvBtn.classList.toggle("active-toggle", Boolean(conv.muted));
+      muteConvBtn.title = conv.muted ? "Ativar notificações desta conversa" : "Silenciar esta conversa";
+    }
+    if (pinConvBtn) {
+      pinConvBtn.classList.toggle("active-toggle", Boolean(conv.pinned));
+      pinConvBtn.title = conv.pinned ? "Desafixar conversa" : "Fixar conversa no topo";
+    }
+  }
+
+  function updateScrollDownFab() {
+    if (!messagesArea || !scrollDownBtn) return;
+    const dist = messagesArea.scrollHeight - messagesArea.scrollTop - messagesArea.clientHeight;
+    scrollDownBtn.hidden = dist < 180;
   }
 
   function renderMessages(forceScroll = false) {
@@ -562,75 +690,98 @@
 
     if (state.activeMessages.length === 0) {
       messagesArea.innerHTML = `<div class="wa-sys-pill">🔒 Conversa permanente iniciada. Envie sua primeira mensagem!</div>`;
+      updateScrollDownFab();
       return;
     }
 
-    messagesArea.innerHTML = state.activeMessages
-      .map((m) => {
-        if (m.senderId === "system") {
-          return `<div class="wa-sys-pill">${esc(m.text)}</div>`;
+    let lastDayKey = "";
+    const parts = [];
+    for (const m of state.activeMessages) {
+      const hiddenMatch = q && m.senderId !== "system" && !(m.text || "").toLowerCase().includes(q);
+      if (m.createdAt && !hiddenMatch) {
+        const d = new Date(Number(m.createdAt));
+        const dayKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+        if (dayKey !== lastDayKey) {
+          lastDayKey = dayKey;
+          parts.push(`<div class="wa-date-pill">${esc(formatDateLabel(m.createdAt))}</div>`);
         }
-        const hiddenAttr = q && !(m.text || "").toLowerCase().includes(q) ? " hidden" : "";
-        const side = m.isMine ? "mine" : "theirs";
-        const showSender = conv.type === "group" && !m.isMine;
-        const senderHtml = showSender
-          ? `<span class="wa-sender-name wa-sender-c${m.senderColor}">${esc(m.senderName)}</span>`
-          : `<span></span>`;
+      }
 
-        const quoteHtml = m.replyTo
-          ? `<div class="wa-quote"><strong>${esc(m.replyTo.author)}</strong><span>${esc(m.replyTo.preview)}</span></div>`
-          : "";
-        const imgHtml = m.imageUrl
-          ? `<button class="wa-msg-img-btn" type="button" data-zoom-img="${esc(m.imageUrl)}"><img class="wa-msg-img" src="${esc(m.imageUrl)}" alt="Foto"></button>`
-          : "";
-        const audHtml = m.audioUrl
-          ? `<audio class="wa-msg-audio" controls preload="metadata" src="${esc(m.audioUrl)}"></audio>`
-          : "";
-        const textHtml = m.deleted
-          ? `<p class="wa-msg-deleted">🚫 Mensagem apagada</p>`
-          : m.text
-            ? `<p class="wa-msg-text">${esc(m.text)}</p>`
-            : "";
+      if (m.senderId === "system") {
+        parts.push(`<div class="wa-sys-pill">${esc(m.text)}</div>`);
+        continue;
+      }
 
-        const reactions = Object.entries(m.reactions || {})
-          .filter(([, arr]) => Array.isArray(arr) && arr.length > 0)
-          .map(([em, arr]) => `<span class="wa-react-chip">${esc(em)}${arr.length > 1 ? " " + arr.length : ""}</span>`)
-          .join("");
+      const hiddenAttr = hiddenMatch ? " hidden" : "";
+      const side = m.isMine ? "mine" : "theirs";
+      const showSender = conv.type === "group" && !m.isMine;
+      const senderHtml = showSender
+        ? `<span class="wa-sender-name wa-sender-c${m.senderColor}">${esc(m.senderName)}</span>`
+        : `<span></span>`;
 
-        const tools = !m.deleted
-          ? `<span class="wa-msg-tools">
-              <button class="wa-mtool" type="button" data-m-reply="${esc(m.id)}" title="Responder">↩</button>
-              ${m.isMine && m.text ? `<button class="wa-mtool" type="button" data-m-edit="${esc(m.id)}" title="Editar">✏️</button>` : ""}
-              ${["👍", "❤️", "😂", "🔥"].map((em) => `<button class="wa-mtool" type="button" data-m-react="${esc(m.id)}" data-emoji="${em}">${em}</button>`).join("")}
-              ${m.isMine || (conv.type === "group" && (conv.adminIds || []).includes(state.me.id)) ? `<button class="wa-mtool" type="button" data-m-del="${esc(m.id)}" title="Apagar">🗑️</button>` : ""}
-            </span>`
+      const fwdHtml = m.forwarded && !m.deleted ? `<div class="wa-forwarded-tag">↪ Encaminhada</div>` : "";
+      const quoteHtml = m.replyTo
+        ? `<div class="wa-quote"><strong>${esc(m.replyTo.author)}</strong><span>${esc(m.replyTo.preview)}</span></div>`
+        : "";
+      const imgHtml = m.imageUrl
+        ? `<button class="wa-msg-img-btn" type="button" data-zoom-img="${esc(m.imageUrl)}"><img class="wa-msg-img" src="${esc(m.imageUrl)}" alt="Foto"></button>`
+        : "";
+      const audHtml = m.audioUrl
+        ? `<audio class="wa-msg-audio" controls preload="metadata" src="${esc(m.audioUrl)}"></audio>`
+        : "";
+      const textHtml = m.deleted
+        ? `<p class="wa-msg-deleted">🚫 Mensagem apagada</p>`
+        : m.text
+          ? `<p class="wa-msg-text">${esc(m.text)}</p>`
           : "";
 
-        const tickHtml = m.isMine
-          ? m.seen
-            ? `<span class="wa-tick seen">✓✓</span>`
-            : `<span class="wa-tick">✓</span>`
-          : "";
+      const reactions = Object.entries(m.reactions || {})
+        .filter(([, arr]) => Array.isArray(arr) && arr.length > 0)
+        .map(([em, arr]) => `<span class="wa-react-chip">${esc(em)}${arr.length > 1 ? " " + arr.length : ""}</span>`)
+        .join("");
 
-        return `<div class="wa-msg-row ${side}"${hiddenAttr}>
-          <div class="wa-bubble">
-            <div class="wa-bubble-head">${senderHtml}${tools}</div>
-            ${quoteHtml}
-            ${imgHtml}
-            ${audHtml}
-            ${textHtml}
-            <div class="wa-bubble-foot">
-              <div class="wa-react-row">${reactions}</div>
-              <span class="wa-msg-meta">${m.edited ? "<em>editada</em>" : ""}${esc(m.timeUtc)}${tickHtml}</span>
-            </div>
+      const tools = !m.deleted
+        ? `<span class="wa-msg-tools">
+            <button class="wa-mtool" type="button" data-m-reply="${esc(m.id)}" title="Responder">↩</button>
+            ${m.text ? `<button class="wa-mtool" type="button" data-m-copy="${esc(m.id)}" title="Copiar texto">📋</button>` : ""}
+            <button class="wa-mtool" type="button" data-m-forward="${esc(m.id)}" title="Encaminhar">↪️</button>
+            <button class="wa-mtool" type="button" data-m-star="${esc(m.id)}" title="${m.starred ? "Remover favorita" : "Favoritar"}">${m.starred ? "★" : "☆"}</button>
+            ${m.isMine && m.text ? `<button class="wa-mtool" type="button" data-m-edit="${esc(m.id)}" title="Editar">✏️</button>` : ""}
+            ${["👍", "❤️", "😂", "🔥"].map((em) => `<button class="wa-mtool" type="button" data-m-react="${esc(m.id)}" data-emoji="${em}">${em}</button>`).join("")}
+            ${m.isMine || (conv.type === "group" && (conv.adminIds || []).includes(state.me.id)) ? `<button class="wa-mtool" type="button" data-m-del="${esc(m.id)}" title="Apagar">🗑️</button>` : ""}
+          </span>`
+        : "";
+
+      const tickHtml = m.isMine
+        ? m.seen
+          ? `<span class="wa-tick seen">✓✓</span>`
+          : `<span class="wa-tick">✓</span>`
+        : "";
+      const starHtml = m.starred ? `<span class="wa-star-mark" title="Favorita">⭐</span>` : "";
+      const displayTime = formatLocalTime(m.createdAt) || m.timeUtc || "";
+
+      parts.push(`<div class="wa-msg-row ${side}"${hiddenAttr}>
+        <div class="wa-bubble">
+          <div class="wa-bubble-head">${senderHtml}${tools}</div>
+          ${fwdHtml}
+          ${quoteHtml}
+          ${imgHtml}
+          ${audHtml}
+          ${textHtml}
+          <div class="wa-bubble-foot">
+            <div class="wa-react-row">${reactions}</div>
+            <span class="wa-msg-meta">${starHtml}${m.edited ? "<em>editada</em>" : ""}${esc(displayTime)}${tickHtml}</span>
           </div>
-        </div>`;
-      })
-      .join("");
+        </div>
+      </div>`);
+    }
+
+    messagesArea.innerHTML = parts.join("");
 
     if (forceScroll || wasNearBottom) {
       messagesArea.scrollTop = messagesArea.scrollHeight;
     }
+    updateScrollDownFab();
   }
 
   function renderInfoPanel() {
@@ -638,12 +789,34 @@
     if (!conv || !infoPanel || !infoBody) return;
     if (infoHeading) infoHeading.textContent = conv.type === "group" ? "Dados do grupo" : "Dados do contato";
 
+    const sharedPhotos = state.activeMessages.filter((m) => !m.deleted && m.imageUrl);
+    const mediaHtml = `<div class="wa-profile-card">
+      <label>📸 Mídia da conversa (${sharedPhotos.length})</label>
+      ${
+        sharedPhotos.length
+          ? `<div class="wa-media-grid">${sharedPhotos
+              .slice(-18)
+              .reverse()
+              .map(
+                (m) => `<button class="wa-media-thumb-btn" type="button" data-info-zoom="${esc(m.imageUrl)}">
+                  <img class="wa-media-thumb" src="${esc(m.imageUrl)}" alt="Mídia">
+                </button>`
+              )
+              .join("")}</div>`
+          : `<span class="wa-muted-xs">Nenhuma foto enviada nesta conversa ainda.</span>`
+      }
+    </div>`;
+
+    const avatarHeroHtml = conv.avatarUrl
+      ? `<button class="wa-avatar-zoom-btn" type="button" data-info-zoom="${esc(conv.avatarUrl)}" title="Ampliar foto">
+          <div class="wa-avatar-circle wa-avatar-xxl">${renderAvatarInner(conv.title, conv.avatarUrl)}</div>
+        </button>`
+      : `<div class="wa-avatar-circle wa-avatar-xxl">${renderAvatarInner(conv.title, conv.avatarUrl)}</div>`;
+
     if (conv.type === "dm") {
       const peer = conv.peer || {};
       infoBody.innerHTML = `
-        <div class="wa-profile-hero">
-          <div class="wa-avatar-circle wa-avatar-xxl">${renderAvatarInner(conv.title, conv.avatarUrl)}</div>
-        </div>
+        <div class="wa-profile-hero">${avatarHeroHtml}</div>
         <div class="wa-center">
           <strong class="wa-info-name">${esc(conv.title)}</strong>
           <div class="wa-muted-xs">@${esc(peer.handle || "")}</div>
@@ -659,23 +832,40 @@
         <div class="wa-profile-card">
           <label>Status</label>
           <div>${conv.online ? "● Online agora" : esc(formatLastSeen(conv.lastSeenAt))}</div>
-        </div>`;
+        </div>
+        ${mediaHtml}
+        <button class="wa-btn wa-btn-danger wa-btn-full" type="button" data-clear-conv>🧹 Limpar mensagens desta conversa</button>`;
       $$("[data-info-call]", infoBody).forEach((b) => {
         b.addEventListener("click", () => startOutgoingCall(b.dataset.infoCall));
       });
     } else {
+      const isAdmin = (conv.adminIds || []).includes(state.me.id);
       const inviteUrl = `${location.origin}/messenger/entrar-grupo/${conv.inviteCode}`;
       const nonMembers = state.people.filter((p) => !(conv.members || []).some((m) => m.id === p.id));
       const addOptions = nonMembers.map((p) => `<option value="${esc(p.id)}">${esc(p.name)} (@${esc(p.handle)})</option>`).join("");
       infoBody.innerHTML = `
-        <div class="wa-profile-hero">
-          <div class="wa-avatar-circle wa-avatar-xxl">${renderAvatarInner(conv.title, conv.avatarUrl)}</div>
-        </div>
+        <div class="wa-profile-hero">${avatarHeroHtml}</div>
         <div class="wa-center">
-          <strong>${esc(conv.title)}</strong>
+          <strong class="wa-info-name">${esc(conv.title)}</strong>
           <div class="wa-muted-xs">Grupo · ${(conv.members || []).length} participantes</div>
         </div>
         ${conv.description ? `<div class="wa-profile-card"><label>Descrição</label><div>${esc(conv.description)}</div></div>` : ""}
+        ${
+          isAdmin
+            ? `<form class="wa-profile-card wa-form" data-edit-group-form>
+                <label>✏️ Editar dados do grupo</label>
+                <input name="name" type="text" maxlength="60" value="${esc(conv.title)}" placeholder="Nome do grupo" required>
+                <input name="description" type="text" maxlength="160" value="${esc(conv.description || "")}" placeholder="Descrição do grupo">
+                <input type="hidden" name="photoData" value="" data-edit-grp-photo-input>
+                <label class="wa-btn wa-btn-sm wa-btn-full">
+                  📷 Trocar foto do grupo
+                  <input type="file" accept="image/jpeg,image/png,image/webp" data-edit-grp-photo-file hidden>
+                </label>
+                <span class="wa-muted-xs" data-edit-grp-photo-status></span>
+                <button class="wa-btn wa-btn-sm wa-btn-primary wa-btn-full" type="submit">Salvar alterações do grupo</button>
+              </form>`
+            : ""
+        }
         <div class="wa-profile-card">
           <label>Link de convite do grupo</label>
           <div class="wa-copy-row">
@@ -694,23 +884,73 @@
               </div>`
             : ""
         }
+        ${mediaHtml}
         <div class="wa-profile-card">
           <label>Participantes (${(conv.members || []).length})</label>
           <div>
             ${(conv.members || [])
-              .map(
-                (m) => `<div class="wa-info-member">
+              .map((m) => {
+                const mIsAdmin = (conv.adminIds || []).includes(m.id);
+                const actions =
+                  isAdmin && m.id !== state.me.id
+                    ? `<span class="wa-member-actions">
+                        ${!mIsAdmin ? `<button class="wa-btn wa-btn-xs" type="button" data-promote-member="${esc(m.id)}">Admin</button>` : ""}
+                        <button class="wa-btn wa-btn-xs wa-btn-danger" type="button" data-remove-member="${esc(m.id)}">Remover</button>
+                      </span>`
+                    : "";
+                return `<div class="wa-info-member">
                   <span class="wa-avatar-circle">${renderAvatarInner(m.name, m.avatarUrl)}</span>
                   <div class="wa-conv-info">
-                    <strong>${esc(m.name)}${(conv.adminIds || []).includes(m.id) ? " · Admin" : ""}</strong>
+                    <strong>${esc(m.name)}${mIsAdmin ? " · Admin" : ""}</strong>
                     <span class="wa-muted-xs">@${esc(m.handle)} · ${esc(m.bio)}</span>
                   </div>
-                </div>`
-              )
+                  ${actions}
+                </div>`;
+              })
               .join("")}
           </div>
         </div>
+        ${isAdmin ? `<button class="wa-btn wa-btn-danger wa-btn-full" type="button" data-clear-conv>🧹 Limpar mensagens do grupo</button>` : ""}
         <button class="wa-btn wa-btn-danger wa-btn-full" type="button" data-leave-group>Sair do grupo</button>`;
+
+      const editGrpFile = $("[data-edit-grp-photo-file]", infoBody);
+      const editGrpPhotoInp = $("[data-edit-grp-photo-input]", infoBody);
+      const editGrpStatus = $("[data-edit-grp-photo-status]", infoBody);
+      if (editGrpFile) {
+        editGrpFile.addEventListener("change", async () => {
+          const f = editGrpFile.files && editGrpFile.files[0];
+          if (!f) return;
+          if (editGrpStatus) editGrpStatus.textContent = "Otimizando foto do grupo...";
+          try {
+            const dataUrl = await stripExifToJpeg(f, 480);
+            if (editGrpPhotoInp) editGrpPhotoInp.value = dataUrl;
+            if (editGrpStatus) editGrpStatus.textContent = "Nova foto pronta! Clique em Salvar.";
+          } catch {
+            if (editGrpStatus) editGrpStatus.textContent = "Erro ao ler foto.";
+          }
+        });
+      }
+
+      const editGrpForm = $("[data-edit-group-form]", infoBody);
+      if (editGrpForm) {
+        editGrpForm.addEventListener("submit", async (ev) => {
+          ev.preventDefault();
+          const fd = new FormData(editGrpForm);
+          const res = await apiJson(`/messenger/api/groups/${conv.id}/update`, {
+            method: "POST",
+            body: {
+              name: fd.get("name"),
+              description: fd.get("description"),
+              photoData: fd.get("photoData"),
+            },
+          });
+          if (res.ok) {
+            await refreshMe();
+            renderInfoPanel();
+            showToast("Grupo atualizado!", "Nome, descrição e foto salvos.");
+          }
+        });
+      }
 
       const copyInv = $("[data-copy-invite]", infoBody);
       if (copyInv) {
@@ -732,6 +972,27 @@
           }
         });
       }
+      $$("[data-promote-member]", infoBody).forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const res = await apiJson(`/messenger/api/groups/${conv.id}/promote`, { method: "POST", body: { userId: btn.dataset.promoteMember } });
+          if (res.ok) {
+            await refreshMe();
+            renderInfoPanel();
+            showToast("Admin", "Participante promovido a administrador.");
+          }
+        });
+      });
+      $$("[data-remove-member]", infoBody).forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          if (!confirm("Remover este participante do grupo?")) return;
+          const res = await apiJson(`/messenger/api/groups/${conv.id}/remove`, { method: "POST", body: { userId: btn.dataset.removeMember } });
+          if (res.ok) {
+            await refreshMe();
+            renderInfoPanel();
+            showToast("Grupo", "Participante removido.");
+          }
+        });
+      });
       const leaveBtn = $("[data-leave-group]", infoBody);
       if (leaveBtn) {
         leaveBtn.addEventListener("click", async () => {
@@ -744,6 +1005,24 @@
           renderActiveChatHeader();
         });
       }
+    }
+
+    $$("[data-info-zoom]", infoBody).forEach((btn) => {
+      btn.addEventListener("click", () => openLightbox(btn.dataset.infoZoom));
+    });
+    const clearBtn = $("[data-clear-conv]", infoBody);
+    if (clearBtn) {
+      clearBtn.addEventListener("click", async () => {
+        if (!confirm("Tem certeza que deseja apagar todas as mensagens desta conversa?")) return;
+        const res = await apiJson(`/messenger/api/conversations/${conv.id}/clear`, { method: "POST", body: {} });
+        if (res.ok) {
+          state.activeMessages = [];
+          renderMessages(true);
+          await refreshMe();
+          renderInfoPanel();
+          showToast("Conversa limpa", "Todas as mensagens foram removidas.");
+        }
+      });
     }
   }
 
@@ -763,11 +1042,15 @@
     state.conversations = res.data.conversations || [];
     state.people = res.data.people || [];
     state.statuses = res.data.statuses || [];
+    state.starredMessages = res.data.starredMessages || [];
+    state.callHistory = res.data.callHistory || [];
 
     renderMe();
     renderConversationsList();
     renderPeopleList();
     renderStatusesList();
+    renderCallHistory();
+    renderStarredDrawer();
     renderActiveChatHeader();
     return true;
   }
@@ -800,6 +1083,58 @@
       $$("[data-pane]").forEach((p) => (p.hidden = p.dataset.pane !== target));
     });
   });
+
+  $$("[data-conv-filter]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      state.convFilter = chip.dataset.convFilter || "all";
+      $$("[data-conv-filter]").forEach((c) => c.classList.toggle("active", c === chip));
+      renderConversationsList();
+    });
+  });
+
+  const openStarredBtn = $("[data-open-starred]");
+  if (openStarredBtn && starredDrawer) {
+    openStarredBtn.addEventListener("click", () => {
+      renderStarredDrawer();
+      starredDrawer.hidden = false;
+    });
+  }
+  const closeStarredBtn = $('[data-close-drawer="starred"]');
+  if (closeStarredBtn && starredDrawer) {
+    closeStarredBtn.addEventListener("click", () => (starredDrawer.hidden = true));
+  }
+  if (starredListEl) {
+    starredListEl.addEventListener("click", (ev) => {
+      const card = ev.target.closest("[data-jump-starred]");
+      if (!card) return;
+      if (starredDrawer) starredDrawer.hidden = true;
+      openConversation(card.dataset.jumpStarred, true);
+    });
+  }
+
+  const copyAppLinkBtn = $("[data-copy-app-link]");
+  if (copyAppLinkBtn) {
+    copyAppLinkBtn.addEventListener("click", () => {
+      const url = `${location.origin}/messenger`;
+      navigator.clipboard?.writeText(url).catch(() => {});
+      showToast("Link do Natal Chat copiado!", `Envie ${url} para seus amigos criarem conta.`);
+    });
+  }
+
+  if (callsListEl) {
+    callsListEl.addEventListener("click", async (ev) => {
+      const btn = ev.target.closest("[data-callback-peer]");
+      if (!btn) return;
+      const peerId = btn.dataset.callbackPeer;
+      const cType = btn.dataset.callbackType || "audio";
+      const res = await apiJson("/messenger/api/dm", { method: "POST", body: { targetUserId: peerId } });
+      if (res.ok && res.data.conversation) {
+        await refreshMe();
+        await openConversation(res.data.conversation.id, false);
+        startOutgoingCall(cType);
+      }
+    });
+  }
 
   const sideSearch = $("[data-side-search]");
   if (sideSearch) {
@@ -1135,11 +1470,11 @@
   }
 
   if (messagesArea) {
+    messagesArea.addEventListener("scroll", updateScrollDownFab, { passive: true });
     messagesArea.addEventListener("click", async (ev) => {
       const zoom = ev.target.closest("[data-zoom-img]");
-      if (zoom && lightbox && lightboxImg) {
-        lightboxImg.src = zoom.dataset.zoomImg;
-        lightbox.hidden = false;
+      if (zoom) {
+        openLightbox(zoom.dataset.zoomImg);
         return;
       }
       const rep = ev.target.closest("[data-m-reply]");
@@ -1153,6 +1488,35 @@
           };
           updateReplyPreview();
           $("[data-msg-input]")?.focus();
+        }
+        return;
+      }
+      const cp = ev.target.closest("[data-m-copy]");
+      if (cp) {
+        const msg = state.activeMessages.find((m) => m.id === cp.dataset.mCopy);
+        if (msg && msg.text) {
+          navigator.clipboard?.writeText(msg.text).catch(() => {});
+          showToast("Copiado!", "Texto da mensagem copiado.");
+        }
+        return;
+      }
+      const fwd = ev.target.closest("[data-m-forward]");
+      if (fwd) {
+        openForwardModal(fwd.dataset.mForward);
+        return;
+      }
+      const starBtn = ev.target.closest("[data-m-star]");
+      if (starBtn) {
+        const res = await apiJson(`/messenger/api/conversations/${state.activeConvId}/star`, {
+          method: "POST",
+          body: { msgId: starBtn.dataset.mStar },
+        });
+        if (res.ok) {
+          state.activeMessages = res.data.messages || [];
+          state.starredMessages = res.data.starredMessages || [];
+          renderMessages(false);
+          renderStarredDrawer();
+          showToast("Favoritas", res.data.starred ? "Mensagem salva em ⭐ Favoritas!" : "Removida das favoritas.");
         }
         return;
       }
@@ -1198,6 +1562,59 @@
     });
   }
 
+  if (scrollDownBtn && messagesArea) {
+    scrollDownBtn.addEventListener("click", () => {
+      messagesArea.scrollTo({ top: messagesArea.scrollHeight, behavior: "smooth" });
+    });
+  }
+
+  function openForwardModal(msgId) {
+    if (!forwardModal || !forwardListEl) return;
+    state.forwardMsgId = msgId;
+    if (!state.conversations.length) {
+      forwardListEl.innerHTML = `<p class="wa-muted">Nenhuma conversa disponível para encaminhar.</p>`;
+    } else {
+      forwardListEl.innerHTML = state.conversations
+        .map(
+          (c) => `<button class="wa-conv-item" type="button" data-forward-target="${esc(c.id)}">
+            <span class="wa-avatar-circle">${renderAvatarInner(c.title, c.avatarUrl)}</span>
+            <span class="wa-conv-info">
+              <strong>${c.type === "group" ? "👥 " : ""}${esc(c.title)}</strong>
+              <span class="wa-muted-xs">${esc(c.subtitle)}</span>
+            </span>
+          </button>`
+        )
+        .join("");
+    }
+    forwardModal.hidden = false;
+  }
+
+  const closeFwdModal = $('[data-close-modal="forward"]');
+  if (closeFwdModal && forwardModal) closeFwdModal.addEventListener("click", () => (forwardModal.hidden = true));
+  if (forwardModal) {
+    forwardModal.addEventListener("click", (ev) => {
+      if (ev.target === forwardModal) forwardModal.hidden = true;
+    });
+  }
+  if (forwardListEl) {
+    forwardListEl.addEventListener("click", async (ev) => {
+      const btn = ev.target.closest("[data-forward-target]");
+      if (!btn || !state.forwardMsgId || !state.activeConvId) return;
+      const targetConvId = btn.dataset.forwardTarget;
+      const res = await apiJson(`/messenger/api/conversations/${state.activeConvId}/forward`, {
+        method: "POST",
+        body: { msgId: state.forwardMsgId, targetConvId },
+      });
+      if (forwardModal) forwardModal.hidden = true;
+      state.forwardMsgId = "";
+      if (res.ok) {
+        await refreshMe();
+        if (targetConvId === state.activeConvId) await openConversation(targetConvId, true);
+        showToast("Encaminhada!", "Mensagem enviada para a conversa escolhida.");
+      }
+    });
+  }
+
   const lbClose = $("[data-lightbox-close]");
   if (lbClose) lbClose.addEventListener("click", () => (lightbox.hidden = true));
   if (lightbox) lightbox.addEventListener("click", (ev) => { if (ev.target === lightbox) lightbox.hidden = true; });
@@ -1212,9 +1629,19 @@
   const closeInfo = $("[data-close-info]");
   if (closeInfo) closeInfo.addEventListener("click", () => (infoPanel.hidden = true));
 
-  const pinBtn = $("[data-pin-conv]");
-  if (pinBtn) {
-    pinBtn.addEventListener("click", async () => {
+  if (muteConvBtn) {
+    muteConvBtn.addEventListener("click", async () => {
+      if (!state.activeConvId) return;
+      const res = await apiJson(`/messenger/api/conversations/${state.activeConvId}/mute`, { method: "POST", body: {} });
+      if (res.ok) {
+        await refreshMe();
+        showToast("Notificações", res.data.muted ? "Conversa silenciada 🔕" : "Notificações ativadas 🔔");
+      }
+    });
+  }
+
+  if (pinConvBtn) {
+    pinConvBtn.addEventListener("click", async () => {
       if (!state.activeConvId) return;
       const res = await apiJson(`/messenger/api/conversations/${state.activeConvId}/pin`, { method: "POST", body: {} });
       if (res.ok) {
@@ -1264,29 +1691,53 @@
   });
 
   const msgPhotoFile = $("[data-msg-photo-file]");
+  const msgCamFile = $("[data-msg-cam-file]");
   const photoBar = $("[data-photo-bar]");
+  const photoThumb = $("[data-photo-thumb]");
   const photoBarLabel = $("[data-photo-bar-label]");
   const photoClear = $("[data-photo-clear]");
-  if (msgPhotoFile) {
-    msgPhotoFile.addEventListener("change", async () => {
-      const f = msgPhotoFile.files && msgPhotoFile.files[0];
-      if (!f) return;
-      if (photoBar) photoBar.hidden = false;
-      if (photoBarLabel) photoBarLabel.textContent = "Removendo EXIF...";
-      try {
-        state.pendingPhotoData = await stripExifToJpeg(f, 1080);
-        const kb = Math.round((state.pendingPhotoData.length * 0.75) / 1024);
-        if (photoBarLabel) photoBarLabel.textContent = `Foto pronta (${kb} KB · sem metadados)`;
-      } catch {
-        state.pendingPhotoData = "";
-        if (photoBar) photoBar.hidden = true;
+
+  async function handlePickedChatPhoto(file) {
+    if (!file) return;
+    if (photoBar) photoBar.hidden = false;
+    if (photoBarLabel) photoBarLabel.textContent = "Otimizando e removendo EXIF...";
+    try {
+      state.pendingPhotoData = await stripExifToJpeg(file, 1080);
+      const kb = Math.round((state.pendingPhotoData.length * 0.75) / 1024);
+      if (photoThumb) {
+        photoThumb.src = state.pendingPhotoData;
+        photoThumb.hidden = false;
       }
+      if (photoBarLabel) photoBarLabel.textContent = `Foto pronta (${kb} KB) — digite uma legenda opcional e envie`;
+      msgInput?.focus();
+    } catch {
+      state.pendingPhotoData = "";
+      if (photoBar) photoBar.hidden = true;
+      showToast("Erro na foto", "Não foi possível processar esta imagem.");
+    }
+  }
+
+  if (msgPhotoFile) {
+    msgPhotoFile.addEventListener("change", () => {
+      const f = msgPhotoFile.files && msgPhotoFile.files[0];
+      if (f) handlePickedChatPhoto(f);
+    });
+  }
+  if (msgCamFile) {
+    msgCamFile.addEventListener("change", () => {
+      const f = msgCamFile.files && msgCamFile.files[0];
+      if (f) handlePickedChatPhoto(f);
     });
   }
   if (photoClear) {
     photoClear.addEventListener("click", () => {
       state.pendingPhotoData = "";
       if (msgPhotoFile) msgPhotoFile.value = "";
+      if (msgCamFile) msgCamFile.value = "";
+      if (photoThumb) {
+        photoThumb.src = "";
+        photoThumb.hidden = true;
+      }
       if (photoBar) photoBar.hidden = true;
     });
   }
@@ -1376,13 +1827,25 @@
 
   let lastTypingSent = 0;
   const msgInput = $("[data-msg-input]");
+  function syncTextareaRows() {
+    if (!msgInput) return;
+    const lines = String(msgInput.value || "").split("\n").length;
+    msgInput.rows = Math.min(5, Math.max(1, lines));
+  }
   if (msgInput) {
     msgInput.addEventListener("input", () => {
+      syncTextareaRows();
       if (!state.activeConvId || !msgInput.value.trim()) return;
       const now = Date.now();
       if (now - lastTypingSent < 1800) return;
       lastTypingSent = now;
       apiJson(`/messenger/api/conversations/${state.activeConvId}/typing`, { method: "POST", body: {} }).catch(() => {});
+    });
+    msgInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        sendCurrentMessage();
+      }
     });
   }
 
@@ -1406,11 +1869,19 @@
         },
       });
       if (res.ok && res.data.ok) {
-        if (msgInput) msgInput.value = "";
+        if (msgInput) {
+          msgInput.value = "";
+          msgInput.rows = 1;
+        }
         state.pendingPhotoData = "";
         state.pendingAudioData = "";
         state.replyTo = null;
         if (msgPhotoFile) msgPhotoFile.value = "";
+        if (msgCamFile) msgCamFile.value = "";
+        if (photoThumb) {
+          photoThumb.src = "";
+          photoThumb.hidden = true;
+        }
         if (photoBar) photoBar.hidden = true;
         updateReplyPreview();
         state.activeMessages = res.data.messages || [];
@@ -1747,6 +2218,7 @@
 
   // ===== SSE Real-Time Stream =====
   let typingHide = null;
+  let sseHasConnected = false;
   function connectSse() {
     if (state.sse) {
       try { state.sse.close(); } catch {}
@@ -1754,13 +2226,34 @@
     const es = new EventSource("/messenger/events");
     state.sse = es;
 
+    es.onopen = async () => {
+      if (connBanner) connBanner.hidden = true;
+      if (sseHasConnected) {
+        await refreshMe();
+        if (state.activeConvId) {
+          const res = await apiJson(`/messenger/api/conversations/${state.activeConvId}/messages`);
+          if (res.ok && res.data.ok) {
+            state.activeMessages = res.data.messages || [];
+            renderMessages(false);
+          }
+        }
+      }
+      sseHasConnected = true;
+    };
+
+    es.onerror = () => {
+      if (connBanner) connBanner.hidden = false;
+    };
+
     es.addEventListener("message", async (ev) => {
       const d = JSON.parse(ev.data || "{}");
       await refreshMe();
+      const targetConv = state.conversations.find((c) => c.id === d.convId);
+      const isMuted = Boolean(targetConv && targetConv.muted);
       if (d.convId && d.convId === state.activeConvId) {
-        if (d.senderId !== state.me?.id) playMsgPop();
+        if (d.senderId !== state.me?.id && !isMuted) playMsgPop();
         await openConversation(d.convId, false);
-      } else if (d.senderId !== state.me?.id) {
+      } else if (d.senderId !== state.me?.id && !isMuted) {
         playMsgPop();
         showToast(d.title || "Nova mensagem", d.body || "", () => openConversation(d.convId, true));
       }
@@ -1792,7 +2285,10 @@
     es.addEventListener("directory_update", () => refreshMe());
     es.addEventListener("status_update", () => refreshMe());
     es.addEventListener("call", (ev) => {
-      try { handleCallEvent(JSON.parse(ev.data || "{}")); } catch {}
+      try {
+        handleCallEvent(JSON.parse(ev.data || "{}"));
+        refreshMe();
+      } catch {}
     });
   }
 
