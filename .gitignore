@@ -3,6 +3,7 @@ server/.admin-key.json
 server/.vapid-keys.json
 server/.push-subs.json
 server/.chats-state.json
+server/.messenger-state.json
 __pycache__/
 *.pyc
 .DS_Store

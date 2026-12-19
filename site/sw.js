@@ -5,15 +5,18 @@
  */
 "use strict";
 
-const CACHE_NAME = "app-natal-shell-v4";
+const CACHE_NAME = "app-natal-shell-v5";
 const SHELL_ASSETS = [
   "/assets/style.css",
   "/assets/live.js",
+  "/assets/messenger.css",
+  "/assets/messenger.js",
   "/assets/logo.svg",
   "/assets/icon-192.png",
   "/assets/icon-512.png",
   "/assets/apple-touch-icon.png",
   "/assets/manifest.webmanifest",
+  "/assets/chat-manifest.webmanifest",
 ];
 
 function buildOfflineHtml(retryUrl) {
@@ -141,10 +144,11 @@ self.addEventListener("push", (event) => {
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const targetUrl = (event.notification && event.notification.data && event.notification.data.url) || "/admin";
+  const matchPrefix = targetUrl.startsWith("/messenger") ? "/messenger" : "/admin";
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clientsList) => {
       for (const client of clientsList) {
-        if (client.url.includes("/admin") && "focus" in client) {
+        if (client.url.includes(matchPrefix) && "focus" in client) {
           return client.focus();
         }
       }

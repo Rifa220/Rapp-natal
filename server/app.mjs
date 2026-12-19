@@ -16,6 +16,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createCloudStore } from "./store.mjs";
+import { createMessengerModule } from "./messenger.mjs";
 import {
   generateVapidKeys,
   isValidVapidKeys,
@@ -1471,6 +1472,11 @@ function renderAdminChatPage(
             </div>
             <span class="count-pill" data-chat-sidebar-count>${chatsList.length}</span>
           </div>
+        </div>
+
+        <div class="chat-search-wrap">
+          <a class="button sm primary full" href="/messenger" target="_blank" rel="noreferrer">💬 Abrir App Natal Chat (Grupos & Perfis)</a>
+          <div class="copy-line mp-diag-line"><code>${escapeHtml(publicOrigin)}/messenger</code></div>
         </div>
 
         <details class="chat-new-drawer">
@@ -3464,6 +3470,14 @@ export function createAppServer(options = {}) {
   }
 
   const activeLinks = new Map();
+  const messenger = createMessengerModule({
+    cloudStore,
+    messengerPath: options.messengerPath,
+    getVapidKeys: () => vapidKeys,
+    pushFetch,
+    allowLocalPush,
+    getPublicOrigin: (req) => getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride),
+  });
   const storedOrders = new Map();
   const ordersByStatusToken = new Map();
   const ordersByMpPaymentId = new Map();
@@ -4197,6 +4211,11 @@ export function createAppServer(options = {}) {
     }
 
     await ensureHydrated();
+
+    if (pathname.startsWith("/messenger")) {
+      const handled = await messenger.handleRequest(req, res, pathname, method, respHeaders);
+      if (handled) return;
+    }
 
     // Foto de perfil do Admin: GET /img/profile/admin
     if (pathname === "/img/profile/admin" && (method === "GET" || method === "HEAD")) {
@@ -6254,6 +6273,7 @@ export function createAppServer(options = {}) {
   server.on("close", () => {
     clearInterval(sweep);
     clearInterval(sseHeartbeat);
+    messenger.shutdown();
     for (const entry of [...adminSseClients]) {
       try {
         entry.res.end();
