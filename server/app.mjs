@@ -1530,10 +1530,19 @@ function renderAdminChatPage(
           </div>
         </div>
 
-        <div class="chat-search-wrap">
-          <a class="button sm primary full" href="/messenger" target="_blank" rel="noreferrer">💬 Abrir App Natal Chat (Grupos & Perfis)</a>
-          <div class="copy-line mp-diag-line"><code>${escapeHtml(publicOrigin)}/messenger</code></div>
-        </div>
+        ${
+          process.env.CHAT_APP_URL
+            ? `<div class="chat-search-wrap">
+                <a class="button sm primary full" href="${escapeHtml(process.env.CHAT_APP_URL)}" target="_blank" rel="noreferrer noopener">💬 Abrir App Natal Chat (Independente)</a>
+                <div class="copy-line mp-diag-line"><code>${escapeHtml(process.env.CHAT_APP_URL)}</code></div>
+              </div>`
+            : String(process.env.APP_MODE || "both").toLowerCase() !== "store"
+              ? `<div class="chat-search-wrap">
+                  <a class="button sm primary full" href="/messenger" target="_blank" rel="noreferrer">💬 Abrir App Natal Chat (Grupos & Perfis)</a>
+                  <div class="copy-line mp-diag-line"><code>${escapeHtml(publicOrigin)}/messenger</code></div>
+                </div>`
+              : ""
+        }
 
         <details class="chat-new-drawer">
           <summary>👤 Editar meu perfil (foto, nome e recado)</summary>
@@ -3804,15 +3813,19 @@ export function createAppServer(options = {}) {
     return couponsList.some((c) => !c.maxUses || (c.usedCount || 0) < c.maxUses);
   }
 
+  const appMode = String(options.appMode ?? process.env.APP_MODE ?? "both").trim().toLowerCase();
+  const enableEmbeddedMessenger = appMode !== "store";
   const activeLinks = new Map();
-  const messenger = createMessengerModule({
-    cloudStore,
-    messengerPath: options.messengerPath,
-    getVapidKeys: () => vapidKeys,
-    pushFetch,
-    allowLocalPush,
-    getPublicOrigin: (req) => getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride),
-  });
+  const messenger = enableEmbeddedMessenger
+    ? createMessengerModule({
+        cloudStore,
+        messengerPath: options.messengerPath,
+        getVapidKeys: () => vapidKeys,
+        pushFetch,
+        allowLocalPush,
+        getPublicOrigin: (req) => getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride),
+      })
+    : null;
   const storedOrders = new Map();
   const ordersByStatusToken = new Map();
   const ordersByMpPaymentId = new Map();
@@ -4593,7 +4606,7 @@ export function createAppServer(options = {}) {
 
     await ensureHydrated();
 
-    if (pathname.startsWith("/messenger")) {
+    if (messenger && pathname.startsWith("/messenger")) {
       const handled = await messenger.handleRequest(req, res, pathname, method, respHeaders);
       if (handled) return;
     }
@@ -6856,7 +6869,7 @@ export function createAppServer(options = {}) {
   server.on("close", () => {
     clearInterval(sweep);
     clearInterval(sseHeartbeat);
-    messenger.shutdown();
+    if (messenger) messenger.shutdown();
     for (const entry of [...adminSseClients]) {
       try {
         entry.res.end();

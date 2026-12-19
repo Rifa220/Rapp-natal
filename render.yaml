@@ -1,4 +1,5 @@
 services:
+  # 1. App Natal (Loja, Encomendas, Pix Automático e Painel Admin — 100% independente)
   - type: web
     name: app-natal
     runtime: node
@@ -9,6 +10,10 @@ services:
     envVars:
       - key: HOST
         value: 0.0.0.0
+      - key: APP_MODE
+        value: store
+      - key: CHAT_APP_URL
+        sync: false
       - key: ADMIN_KEY
         sync: false
       - key: PUBLIC_URL
@@ -21,6 +26,30 @@ services:
         sync: false
       - key: UPSTASH_REDIS_REST_TOKEN
         sync: false
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+
+  # 2. Natal Chat (App estilo WhatsApp — URL, servidor, PWA e dados 100% independentes)
+  - type: web
+    name: natal-chat
+    runtime: node
+    plan: free
+    buildCommand: node scripts/build.mjs
+    startCommand: node server/chat-server.mjs
+    healthCheckPath: /health
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: PUBLIC_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      - key: CHAT_REDIS_PREFIX
+        value: natalchat:v1:
       - key: VAPID_PUBLIC_KEY
         sync: false
       - key: VAPID_PRIVATE_KEY

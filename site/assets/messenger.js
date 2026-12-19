@@ -4,9 +4,15 @@
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
+  const isStandaloneRoot = document.body.dataset.standaloneRoot === "1";
+  function chatAppBaseUrl() {
+    return isStandaloneRoot ? location.origin : `${location.origin}/messenger`;
+  }
+
   // ===== PWA Install & Service Worker =====
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+    const swUrl = isStandaloneRoot ? "/chat-sw.js" : "/sw.js";
+    navigator.serviceWorker.register(swUrl, { scope: "/" }).catch(() => {});
   }
 
   let deferredPwaPrompt = null;
@@ -679,7 +685,7 @@
       return `${u.name} @${u.handle} ${u.bio}`.toLowerCase().includes(q);
     });
     if (list.length === 0) {
-      peopleListEl.innerHTML = `<div class="wa-empty-stage"><p>Nenhuma outra pessoa cadastrada ainda. Compartilhe o link <code>${esc(location.origin)}/messenger</code> para seus amigos e clientes criarem o perfil!</p></div>`;
+      peopleListEl.innerHTML = `<div class="wa-empty-stage"><p>Nenhuma outra pessoa cadastrada ainda. Compartilhe o link <code>${esc(chatAppBaseUrl())}</code> para seus amigos e clientes criarem o perfil!</p></div>`;
       return;
     }
     peopleListEl.innerHTML = list
@@ -1098,7 +1104,7 @@
       }
     } else {
       const isAdmin = (conv.adminIds || []).includes(state.me.id);
-      const inviteUrl = `${location.origin}/messenger/entrar-grupo/${conv.inviteCode}`;
+      const inviteUrl = `${chatAppBaseUrl()}/entrar-grupo/${conv.inviteCode}`;
       const nonMembers = state.people.filter((p) => !(conv.members || []).some((m) => m.id === p.id));
       const addOptions = nonMembers.map((p) => `<option value="${esc(p.id)}">${esc(p.name)} (@${esc(p.handle)})</option>`).join("");
       infoBody.innerHTML = `
@@ -1382,7 +1388,7 @@
   const copyAppLinkBtn = $("[data-copy-app-link]");
   if (copyAppLinkBtn) {
     copyAppLinkBtn.addEventListener("click", () => {
-      const url = `${location.origin}/messenger`;
+      const url = chatAppBaseUrl();
       navigator.clipboard?.writeText(url).catch(() => {});
       showToast("Link do Natal Chat copiado!", `Envie ${url} para seus amigos criarem conta.`);
     });

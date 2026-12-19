@@ -168,8 +168,11 @@ function colorIndexForId(id) {
   return h % SENDER_COLOR_COUNT;
 }
 
-function renderMessengerHtml(inviteCode = "") {
+function renderMessengerHtml(inviteCode = "", options = {}) {
+  const standaloneRoot = Boolean(options.standaloneRoot);
   const inviteAttr = inviteCode ? ` data-invite-code="${escapeHtml(inviteCode)}"` : "";
+  const rootAttr = standaloneRoot ? ` data-standalone-root="1"` : "";
+  const manifestHref = standaloneRoot ? "/manifest.webmanifest" : "/assets/chat-manifest.webmanifest";
   return `<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
@@ -186,11 +189,11 @@ function renderMessengerHtml(inviteCode = "") {
   <title>Natal Chat</title>
   <link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
   <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png">
-  <link rel="manifest" href="/assets/chat-manifest.webmanifest">
+  <link rel="manifest" href="${manifestHref}">
   <link rel="stylesheet" href="/assets/messenger.css">
   <script src="/assets/messenger.js" defer></script>
 </head>
-<body class="wa-body"${inviteAttr}>
+<body class="wa-body"${inviteAttr}${rootAttr}>
   <!-- Tela de Login / Criar Perfil -->
   <section class="wa-auth-screen" data-auth-screen>
     <div class="wa-auth-card">
@@ -781,6 +784,7 @@ function renderMessengerHtml(inviteCode = "") {
 export function createMessengerModule(options = {}) {
   const cloudStore = options.cloudStore;
   const messengerPath = options.messengerPath || DEFAULT_MESSENGER_FILE;
+  const standaloneRoot = Boolean(options.standaloneRoot);
   const getVapidKeys = options.getVapidKeys || (() => null);
   const pushFetch = options.pushFetch || globalThis.fetch;
   const allowLocalPush = Boolean(options.allowLocalPush);
@@ -1392,12 +1396,14 @@ export function createMessengerModule(options = {}) {
     const isHttps = req.headers["x-forwarded-proto"] === "https" || Boolean(req.socket && req.socket.encrypted);
     const maxAgeSec = 400 * 24 * 3600;
     const expiresUtc = new Date(Date.now() + maxAgeSec * 1000).toUTCString();
-    return `${SESSION_COOKIE_NAME}=${encodeURIComponent(sid)}; Path=/messenger; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}; Expires=${expiresUtc}${isHttps ? "; Secure" : ""}`;
+    const cookiePath = standaloneRoot ? "/" : "/messenger";
+    return `${SESSION_COOKIE_NAME}=${encodeURIComponent(sid)}; Path=${cookiePath}; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}; Expires=${expiresUtc}${isHttps ? "; Secure" : ""}`;
   }
 
   function buildClearCookie(req) {
     const isHttps = req.headers["x-forwarded-proto"] === "https" || Boolean(req.socket && req.socket.encrypted);
-    return `${SESSION_COOKIE_NAME}=; Path=/messenger; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT${isHttps ? "; Secure" : ""}`;
+    const cookiePath = standaloneRoot ? "/" : "/messenger";
+    return `${SESSION_COOKIE_NAME}=; Path=${cookiePath}; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT${isHttps ? "; Secure" : ""}`;
   }
 
   function sendJson(res, status, obj, headers, extraHeaders = {}) {
@@ -1449,18 +1455,20 @@ export function createMessengerModule(options = {}) {
   }
 
   async function handleRequest(req, res, pathname, method, respHeaders) {
-    if (!pathname.startsWith("/messenger")) return false;
+    const isRootPage = standaloneRoot && pathname === "/";
+    const rootInviteMatch = standaloneRoot ? /^\/entrar-grupo\/([A-Za-z0-9_-]{6,24})$/.exec(pathname) : null;
+    if (!isRootPage && !rootInviteMatch && !pathname.startsWith("/messenger")) return false;
     await ensureMessengerHydrated();
 
-    // Página principal do Natal Chat (ou link de convite de grupo)
-    if ((pathname === "/messenger" || pathname === "/messenger/") && (method === "GET" || method === "HEAD")) {
-      sendHtml(res, 200, renderMessengerHtml(""), method, respHeaders);
+    // Página principal do Natal Chat (raiz "/" quando independente, ou "/messenger")
+    if ((isRootPage || pathname === "/messenger" || pathname === "/messenger/") && (method === "GET" || method === "HEAD")) {
+      sendHtml(res, 200, renderMessengerHtml("", { standaloneRoot }), method, respHeaders);
       return true;
     }
 
-    const inviteMatch = /^\/messenger\/entrar-grupo\/([A-Za-z0-9_-]{6,24})$/.exec(pathname);
+    const inviteMatch = rootInviteMatch || /^\/messenger\/entrar-grupo\/([A-Za-z0-9_-]{6,24})$/.exec(pathname);
     if (inviteMatch && (method === "GET" || method === "HEAD")) {
-      sendHtml(res, 200, renderMessengerHtml(inviteMatch[1]), method, respHeaders);
+      sendHtml(res, 200, renderMessengerHtml(inviteMatch[1], { standaloneRoot }), method, respHeaders);
       return true;
     }
 

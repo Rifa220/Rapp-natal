@@ -9,6 +9,8 @@
   },
   "scripts": {
     "start": "node server/app.mjs",
+    "start:store": "node server/app.mjs",
+    "start:chat": "node server/chat-server.mjs",
     "build": "node scripts/build.mjs",
     "audit": "node scripts/audit.mjs"
   }

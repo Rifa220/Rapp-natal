@@ -15,6 +15,7 @@ const ALLOWED_LOCAL_SCRIPTS = new Set([
   "assets/messenger.js",
   "assets\\messenger.js",
   "sw.js",
+  "chat-sw.js",
 ]);
 
 const FORBIDDEN_EXTENSIONS = new Set([
