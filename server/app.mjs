@@ -32,6 +32,7 @@ const COUPONS_PATH = path.join(__dirname, "coupons.json");
 const DEFAULT_KEY_FILE = path.join(__dirname, ".admin-key.json");
 const DEFAULT_VAPID_FILE = path.join(__dirname, ".vapid-keys.json");
 const DEFAULT_PUSH_SUBS_FILE = path.join(__dirname, ".push-subs.json");
+const DEFAULT_CHATS_FILE = path.join(__dirname, ".chats-state.json");
 
 const HOST = process.env.HOST || "127.0.0.1";
 const PORT = Number(process.env.PORT || 8080);
@@ -102,6 +103,9 @@ function saveCatalogFile(items, catalogPath = CATALOG_PATH) {
 function loadSettings(settingsPath = SETTINGS_PATH) {
   const defaults = {
     appName: "App Natal",
+    adminProfileName: "Atendimento · App Natal",
+    adminProfileBio: "Disponível para pedidos, dúvidas e ligações.",
+    adminProfilePhoto: "",
     storeOpen: true,
     closedMessage: "Estamos temporariamente fechados no momento. Voltamos em breve!",
     minOrderValue: 0,
@@ -927,36 +931,79 @@ function renderOrdersCardsHtml(adminToken, adminSession, filteredOrders, hasFilt
     .join("");
 }
 
+function formatLastSeenUtc(ts) {
+  if (!ts) return "Offline";
+  const d = new Date(Number(ts));
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mm = String(d.getUTCMinutes()).padStart(2, "0");
+  return `Visto por último às ${hh}:${mm} UTC`;
+}
+
+function renderAvatarHtml(name, avatarUrl = "", sizeClass = "") {
+  const extra = sizeClass ? ` ${sizeClass}` : "";
+  if (avatarUrl) {
+    return `<img class="chat-avatar-img${extra}" src="${escapeHtml(avatarUrl)}" alt="${escapeHtml(name || "Perfil")}">`;
+  }
+  return `<span class="chat-avatar${extra}" aria-hidden="true">${escapeHtml(getAvatarInitial(name))}</span>`;
+}
+
 function renderCallOverlayHtml() {
   return `
   <div class="toast-stack" data-toast-stack aria-live="polite"></div>
+
+  <button class="call-mini-bar" type="button" data-call-mini-bar hidden>
+    <span class="status-dot" aria-hidden="true"></span>
+    <span data-call-mini-text>Voltar à ligação · 00:00</span>
+  </button>
+
+  <div class="photo-lightbox" data-photo-lightbox hidden role="dialog" aria-modal="true" aria-label="Visualizar foto">
+    <button class="lightbox-close" type="button" data-lightbox-close aria-label="Fechar foto">×</button>
+    <img class="lightbox-img" data-lightbox-img src="" alt="Foto ampliada">
+  </div>
+
   <div class="call-overlay" data-call-overlay hidden role="dialog" aria-modal="true" aria-label="Ligação de voz ou vídeo">
-    <div class="call-card">
+    <div class="call-fullscreen">
       <div class="call-video-stage" data-call-video-stage hidden>
         <video class="call-remote-video" data-call-remote-video autoplay playsinline></video>
         <video class="call-local-video" data-call-local-video autoplay muted playsinline></video>
       </div>
       <audio data-call-remote-audio autoplay playsinline></audio>
 
-      <div class="call-header-info">
+      <div class="call-top-bar">
+        <div class="call-top-peer">
+          <img class="call-top-avatar" data-call-top-avatar src="" alt="" hidden>
+          <div>
+            <strong class="call-peer-name" data-call-peer-name>Cliente</strong>
+            <div class="call-sub-row">
+              <span class="call-state-text" data-call-state>Chamando...</span>
+              <span class="call-timer" data-call-timer hidden>00:00</span>
+            </div>
+          </div>
+        </div>
+        <button class="call-min-btn" type="button" data-call-minimize hidden title="Minimizar para ver o chat">💬 Chat</button>
+      </div>
+
+      <div class="call-center-stage" data-call-center-stage>
         <div class="call-avatar-ring" data-call-avatar-ring>
+          <img class="call-avatar-photo" data-call-avatar-img src="" alt="" hidden>
           <span class="call-avatar-letter" data-call-avatar>C</span>
         </div>
-        <strong class="call-peer-name" data-call-peer-name>Cliente</strong>
-        <span class="call-state-text" data-call-state>Chamando...</span>
-        <span class="call-timer" data-call-timer hidden>00:00</span>
+        <strong class="call-center-name" data-call-center-name>Cliente</strong>
+        <span class="call-center-status" data-call-center-status>Ligação recebida...</span>
       </div>
 
-      <div class="call-actions call-actions-incoming" data-call-incoming-actions hidden>
-        <button class="call-btn call-btn-reject" type="button" data-call-reject>Recusar</button>
-        <button class="call-btn call-btn-accept" type="button" data-call-accept>Atender</button>
-      </div>
+      <div class="call-dock">
+        <div class="call-actions call-actions-incoming" data-call-incoming-actions hidden>
+          <button class="call-btn call-btn-reject call-btn-big" type="button" data-call-reject>✕ Recusar</button>
+          <button class="call-btn call-btn-accept call-btn-big" type="button" data-call-accept>📞 Atender</button>
+        </div>
 
-      <div class="call-actions call-actions-active" data-call-active-actions hidden>
-        <button class="call-btn call-btn-tool" type="button" data-call-mute aria-pressed="false" title="Mutar microfone">🎤 Mudo</button>
-        <button class="call-btn call-btn-tool" type="button" data-call-cam aria-pressed="false" title="Ligar/Desligar câmera" hidden>📹 Câmera</button>
-        <button class="call-btn call-btn-tool" type="button" data-call-flip title="Trocar câmera" hidden>🔄 Virar</button>
-        <button class="call-btn call-btn-reject" type="button" data-call-hangup>Encerrar</button>
+        <div class="call-actions call-actions-active" data-call-active-actions hidden>
+          <button class="call-btn call-btn-tool" type="button" data-call-mute aria-pressed="false" title="Mutar microfone">🎤 Mudo</button>
+          <button class="call-btn call-btn-tool" type="button" data-call-cam aria-pressed="false" title="Ligar/Desligar câmera" hidden>📹 Câmera</button>
+          <button class="call-btn call-btn-tool" type="button" data-call-flip title="Trocar câmera" hidden>🔄 Virar</button>
+          <button class="call-btn call-btn-reject" type="button" data-call-hangup>📞 Desligar</button>
+        </div>
       </div>
     </div>
   </div>`;
@@ -1043,7 +1090,14 @@ function getAvatarInitial(name) {
   return clean ? clean[0].toUpperCase() : "C";
 }
 
-function renderChatMessagesHtml(messages, viewerRole, roomToken = "", adminContext = null, clientCsrf = "") {
+function renderChatMessagesHtml(
+  messages,
+  viewerRole,
+  roomToken = "",
+  adminContext = null,
+  clientCsrf = "",
+  adminDisplayName = "Atendimento"
+) {
   if (!messages || messages.length === 0) {
     return `<div class="chat-empty">Nenhuma mensagem ainda. Envie a primeira mensagem abaixo ou inicie uma ligação.</div>`;
   }
@@ -1051,6 +1105,11 @@ function renderChatMessagesHtml(messages, viewerRole, roomToken = "", adminConte
     ? `${adminContext.basePath}/chat-reagir`
     : roomToken
       ? `/chat/${roomToken}/react`
+      : "";
+  const editAction = adminContext
+    ? `${adminContext.basePath}/chat-editar-msg`
+    : roomToken
+      ? `/chat/${roomToken}/edit`
       : "";
   const reactCsrf = adminContext ? adminContext.csrf : clientCsrf;
 
@@ -1061,7 +1120,8 @@ function renderChatMessagesHtml(messages, viewerRole, roomToken = "", adminConte
       }
       const isMine = msg.sender === viewerRole;
       const sideClass = isMine ? "chat-row mine" : "chat-row theirs";
-      const authorLabel = msg.sender === "admin" ? "Atendimento" : msg.author || "Cliente";
+      const authorLabel = msg.sender === "admin" ? msg.author || adminDisplayName : msg.author || "Cliente";
+      const editedTag = msg.edited ? `<span class="chat-edited">(editada)</span>` : "";
       const ticks = isMine
         ? msg.seen
           ? `<span class="chat-ticks seen" title="Visualizada" aria-label="Visualizada">✓✓</span>`
@@ -1078,7 +1138,7 @@ function renderChatMessagesHtml(messages, viewerRole, roomToken = "", adminConte
 
       const imageHtml =
         msg.imageId && roomToken
-          ? `<a class="chat-img-link" href="/chat/${escapeHtml(roomToken)}/img/${escapeHtml(msg.imageId)}" target="_blank" rel="noreferrer"><img class="chat-img" src="/chat/${escapeHtml(roomToken)}/img/${escapeHtml(msg.imageId)}" alt="Foto enviada"></a>`
+          ? `<button class="chat-img-btn" type="button" data-lightbox-src="/chat/${escapeHtml(roomToken)}/img/${escapeHtml(msg.imageId)}"><img class="chat-img" src="/chat/${escapeHtml(roomToken)}/img/${escapeHtml(msg.imageId)}" alt="Foto enviada"></button>`
           : "";
 
       const audioHtml =
@@ -1092,6 +1152,11 @@ function renderChatMessagesHtml(messages, viewerRole, roomToken = "", adminConte
           : "";
 
       const previewForReply = (msg.text || (msg.audioId ? "🎤 Mensagem de áudio" : msg.imageId ? "📷 Foto" : "Mensagem")).slice(0, 70);
+
+      const editBtnHtml =
+        isMine && msg.text && msg.id && editAction
+          ? `<button class="chat-mini-act" type="button" data-edit-btn data-edit-url="${escapeHtml(editAction)}" data-edit-csrf="${escapeHtml(reactCsrf)}" data-edit-token="${escapeHtml(roomToken)}" data-edit-msg="${escapeHtml(msg.id)}" data-edit-text="${escapeHtml(msg.text)}" title="Editar mensagem">✏️</button>`
+          : "";
 
       const deleteBtnHtml =
         adminContext && msg.id
@@ -1127,12 +1192,13 @@ function renderChatMessagesHtml(messages, viewerRole, roomToken = "", adminConte
         : "";
 
       return `
-      <div class="${sideClass}" data-msg-id="${escapeHtml(msg.id || "")}">
+      <div class="${sideClass}" data-msg-id="${escapeHtml(msg.id || "")}" data-msg-search-text="${escapeHtml((msg.text || "").toLowerCase())}">
         <div class="chat-bubble">
           <div class="chat-bubble-top">
             ${!isMine ? `<span class="chat-author">${escapeHtml(authorLabel)}</span>` : "<span></span>"}
             <div class="chat-bubble-tools">
               ${replyBtn}
+              ${editBtnHtml}
               ${quickReactBtns}
               ${deleteBtnHtml}
             </div>
@@ -1144,7 +1210,7 @@ function renderChatMessagesHtml(messages, viewerRole, roomToken = "", adminConte
           ${actionHtml}
           <div class="chat-bubble-foot">
             ${reactionsHtml}
-            <span class="chat-meta">${escapeHtml(msg.timeUtc)}${ticks}</span>
+            <span class="chat-meta">${editedTag}${escapeHtml(msg.timeUtc)}${ticks}</span>
           </div>
         </div>
       </div>`;
@@ -1169,13 +1235,15 @@ function renderChatSidebarHtml(adminToken, chatsList, selectedToken = "") {
           ? `<span class="chat-unread">${escapeHtml(room.unreadByAdmin)}</span>`
           : "";
       const title = room.clientName || (room.orderCode ? `Pedido ${room.orderCode}` : "Cliente");
+      const avatarUrl = room.clientPhotoObj ? `/img/profile/chat/${room.token}` : "";
+      const timeLabel = room.expiresAt === null ? (room.pinned ? "📌 Fixada" : "Sempre") : formatRemaining(room.expiresAt - Date.now());
       return `
-      <a class="chat-thread${isSelected ? " active" : ""}" href="${escapeHtml(chatBase)}/${escapeHtml(room.token)}">
-        <span class="chat-avatar" aria-hidden="true">${escapeHtml(getAvatarInitial(title))}</span>
+      <a class="chat-thread${isSelected ? " active" : ""}" href="${escapeHtml(chatBase)}/${escapeHtml(room.token)}" data-thread-search="${escapeHtml((title + " " + preview + " " + (room.orderCode || "")).toLowerCase())}">
+        ${renderAvatarHtml(title, avatarUrl)}
         <span class="chat-thread-body">
           <span class="chat-thread-top">
-            <strong>${escapeHtml(title)}</strong>
-            <span class="muted-small">${escapeHtml(formatRemaining(room.expiresAt - Date.now()))}</span>
+            <strong>${room.pinned ? "📌 " : ""}${escapeHtml(title)}</strong>
+            <span class="muted-small">${escapeHtml(timeLabel)}</span>
           </span>
           <span class="chat-thread-bottom">
             <span class="chat-preview">${escapeHtml(preview)}</span>
@@ -1240,24 +1308,33 @@ function renderAdminChatPage(
   chatsList,
   selectedChat,
   publicOrigin,
-  flash = null
+  flash = null,
+  settingsObj = null,
+  adminAvatarUrl = ""
 ) {
   const basePath = `/admin/${adminToken}`;
-  const chatBase = `${basePath}/chat`;
+  const adminName = (settingsObj && settingsObj.adminProfileName) || "Atendimento · App Natal";
+  const adminBio = (settingsObj && settingsObj.adminProfileBio) || "Disponível para pedidos, dúvidas e ligações.";
   const sidebarHtml = renderChatSidebarHtml(adminToken, chatsList, selectedChat ? selectedChat.token : "");
+
+  const emojiStripHtml = ["😀", "😂", "😍", "🔥", "🙏", "❤️", "👍", "🎉", "✅", "🎄"]
+    .map((em) => `<button class="emoji-chip" type="button" data-emoji-insert="${em}">${em}</button>`)
+    .join("");
 
   let mainChatHtml = `
     <div class="chat-placeholder">
       <div class="status-icon neutral" aria-hidden="true">💬</div>
       <h2>Selecione ou crie uma conversa</h2>
-      <p class="muted-small">Todas as conversas ficam apenas em memória RAM e se apagam ao encerrar ou expirar.</p>
+      <p class="muted-small">As conversas ficam sempre disponíveis para mensagens, fotos, áudios e ligações de voz ou vídeo.</p>
     </div>`;
 
   if (selectedChat) {
     const roomTitle = selectedChat.clientName || (selectedChat.orderCode ? `Pedido ${selectedChat.orderCode}` : "Cliente");
+    const peerAvatarUrl = selectedChat.clientPhotoObj ? `/img/profile/chat/${selectedChat.token}` : "";
+    const peerBio = selectedChat.clientBio || "Olá! Estou usando o App Natal";
     const roomUrl = `${publicOrigin}/chat/${selectedChat.token}`;
     const waShareUrl = buildWhatsAppUrl(
-      `Olá${selectedChat.clientName ? `, ${selectedChat.clientName}` : ""}! Acesse nosso chat direto aqui:\n${roomUrl}`
+      `Olá${selectedChat.clientName ? `, ${selectedChat.clientName}` : ""}! Acesse nosso chat direto (com voz e vídeo) aqui:\n${roomUrl}`
     );
     const adminCtx = { basePath, csrf: adminSession.csrf };
 
@@ -1266,30 +1343,33 @@ function renderAdminChatPage(
     ).join("");
 
     const peerOnline = Date.now() - (selectedChat.lastClientSeenAt || 0) < 20000;
+    const presenceText = peerOnline ? "● Online agora" : formatLastSeenUtc(selectedChat.lastClientSeenAt);
+    const expiryLabel = selectedChat.expiresAt === null ? "Sempre disponível" : `Expira em ${formatRemaining(selectedChat.expiresAt - Date.now())}`;
+
     mainChatHtml = `
       <div class="chat-window">
         <div class="chat-window-head">
           <div class="chat-peer">
-            <span class="chat-avatar" aria-hidden="true">${escapeHtml(getAvatarInitial(roomTitle))}</span>
+            ${renderAvatarHtml(roomTitle, peerAvatarUrl)}
             <div>
               <strong>${escapeHtml(roomTitle)}</strong>
               <div class="chat-peer-sub">
-                <span class="peer-presence${peerOnline ? " online" : ""}" data-peer-presence>${peerOnline ? "● Online agora" : "Offline"}</span> ·
+                <span class="peer-presence${peerOnline ? " online" : ""}" data-peer-presence>${escapeHtml(presenceText)}</span> ·
                 ${selectedChat.orderCode ? `<code>${escapeHtml(selectedChat.orderCode)}</code> · ` : ""}
-                <span class="muted-small" data-chat-remaining>Expira em ${formatRemaining(selectedChat.expiresAt - Date.now())}</span>
+                <span class="muted-small" data-chat-remaining>${escapeHtml(expiryLabel)}</span>
               </div>
             </div>
           </div>
           <div class="card-actions-inline">
-            <button class="button sm primary" type="button" data-call-start="audio" data-call-token="${escapeHtml(selectedChat.token)}" data-call-peer="${escapeHtml(roomTitle)}" title="Iniciar ligação de voz">📞 Voz</button>
-            <button class="button sm primary" type="button" data-call-start="video" data-call-token="${escapeHtml(selectedChat.token)}" data-call-peer="${escapeHtml(roomTitle)}" title="Iniciar chamada de vídeo">📹 Vídeo</button>
+            <button class="button sm primary" type="button" data-call-start="audio" data-call-token="${escapeHtml(selectedChat.token)}" data-call-peer="${escapeHtml(roomTitle)}" data-call-avatar="${escapeHtml(peerAvatarUrl)}" title="Iniciar ligação de voz">📞 Voz</button>
+            <button class="button sm primary" type="button" data-call-start="video" data-call-token="${escapeHtml(selectedChat.token)}" data-call-peer="${escapeHtml(roomTitle)}" data-call-avatar="${escapeHtml(peerAvatarUrl)}" title="Iniciar chamada de vídeo em tela cheia">📹 Vídeo</button>
             <button class="button sm" type="button" data-sound-toggle aria-pressed="true" title="Ligar ou silenciar alerta sonoro">Som: ON</button>
-            <a class="button sm" href="${escapeHtml(waShareUrl)}" target="_blank" rel="noreferrer noopener">Enviar link</a>
-            <form method="POST" action="${escapeHtml(basePath)}/chat-estender">
+            <form method="POST" action="${escapeHtml(basePath)}/chat-fixar">
               <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
               <input type="hidden" name="chat_token" value="${escapeHtml(selectedChat.token)}">
-              <button class="button sm" type="submit" title="Adicionar +1 hora à sala">+1h</button>
+              <button class="button sm" type="submit" title="Fixar ou desafixar conversa">${selectedChat.pinned ? "📌 Fixada" : "📌 Fixar"}</button>
             </form>
+            <a class="button sm" href="${escapeHtml(waShareUrl)}" target="_blank" rel="noreferrer noopener">Enviar link</a>
             <form method="POST" action="${escapeHtml(basePath)}/chat-limpar">
               <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
               <input type="hidden" name="chat_token" value="${escapeHtml(selectedChat.token)}">
@@ -1298,25 +1378,34 @@ function renderAdminChatPage(
             <form method="POST" action="${escapeHtml(basePath)}/encerrar-chat">
               <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
               <input type="hidden" name="chat_token" value="${escapeHtml(selectedChat.token)}">
-              <button class="button sm danger" type="submit">Encerrar</button>
+              <button class="button sm danger" type="submit">Apagar</button>
             </form>
           </div>
         </div>
 
-        <details class="chat-link-drawer">
-          <summary>Link direto desta conversa (clique para copiar)</summary>
-          <div class="copy-line">
-            <code>${escapeHtml(roomUrl)}</code>
-          </div>
-        </details>
+        <div class="chat-subbar">
+          <details class="chat-info-drawer">
+            <summary>👤 Perfil do contato & link direto</summary>
+            <div class="contact-profile-card">
+              ${renderAvatarHtml(roomTitle, peerAvatarUrl, "avatar-lg")}
+              <div class="contact-profile-meta">
+                <strong>${escapeHtml(roomTitle)}</strong>
+                <span class="muted-small">${escapeHtml(peerBio)}</span>
+                <span class="muted-small">${escapeHtml(presenceText)}</span>
+                <div class="copy-line"><code>${escapeHtml(roomUrl)}</code></div>
+              </div>
+            </div>
+          </details>
+          <input class="chat-msg-search" type="search" placeholder="🔍 Buscar mensagens..." data-msg-search>
+        </div>
 
         <div class="chat-messages" data-chat-messages data-msg-count="${selectedChat.messages.length}">
-          ${renderChatMessagesHtml(selectedChat.messages, "admin", selectedChat.token, adminCtx)}
+          ${renderChatMessagesHtml(selectedChat.messages, "admin", selectedChat.token, adminCtx, "", adminName)}
         </div>
 
         <div class="typing-indicator" data-typing-indicator hidden>
           <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-          <span>Cliente digitando...</span>
+          <span>${escapeHtml(roomTitle)} digitando...</span>
         </div>
 
         <div class="quick-bar">
@@ -1326,6 +1415,10 @@ function renderAdminChatPage(
             <input type="hidden" name="chat_token" value="${escapeHtml(selectedChat.token)}">
             <button class="quick-chip quick-chip-accent" type="submit">+ Link pedido (2 min)</button>
           </form>
+        </div>
+
+        <div class="emoji-bar" aria-label="Emojis rápidos">
+          ${emojiStripHtml}
         </div>
 
         <div class="reply-bar" data-reply-bar hidden>
@@ -1370,33 +1463,63 @@ function renderAdminChatPage(
     <div class="chat-shell">
       <aside class="chat-sidebar">
         <div class="chat-sidebar-head">
-          <div class="section-heading">
-            <h2>Conversas</h2>
+          <div class="chat-self-bar">
+            ${renderAvatarHtml(adminName, adminAvatarUrl)}
+            <div class="chat-self-info">
+              <strong>${escapeHtml(adminName)}</strong>
+              <span class="muted-small">${escapeHtml(adminBio)}</span>
+            </div>
             <span class="count-pill" data-chat-sidebar-count>${chatsList.length}</span>
           </div>
         </div>
+
+        <details class="chat-new-drawer">
+          <summary>👤 Editar meu perfil (foto, nome e recado)</summary>
+          <form class="order-form compact-form" method="POST" action="${escapeHtml(basePath)}/perfil-admin">
+            <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+            <input type="hidden" name="profile_photo" value="" data-prod-photo-input>
+            <div class="form-row">
+              <label for="adm_prof_name">Seu nome no chat e nas ligações</label>
+              <input id="adm_prof_name" name="admin_profile_name" type="text" maxlength="60" value="${escapeHtml(adminName)}" required>
+            </div>
+            <div class="form-row">
+              <label for="adm_prof_bio">Recado / Bio</label>
+              <input id="adm_prof_bio" name="admin_profile_bio" type="text" maxlength="140" value="${escapeHtml(adminBio)}">
+            </div>
+            <div class="form-row">
+              <label for="adm_prof_photo">Sua foto de perfil (sem EXIF)</label>
+              <input id="adm_prof_photo" type="file" accept="image/jpeg,image/png,image/webp" data-prod-photo-file>
+              <span class="muted-small" data-prod-photo-status></span>
+            </div>
+            ${adminAvatarUrl ? `<label class="check-pill"><input type="checkbox" name="remove_photo" value="1"><span>Remover foto atual</span></label>` : ""}
+            <button class="button sm primary full" type="submit">Salvar meu perfil</button>
+          </form>
+        </details>
 
         <details class="chat-new-drawer">
           <summary>+ Nova conversa</summary>
           <form class="order-form compact-form" method="POST" action="${escapeHtml(basePath)}/criar-chat">
             <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
             <div class="form-row">
-              <label for="chat_client">Nome do cliente</label>
+              <label for="chat_client">Nome do contato</label>
               <input id="chat_client" name="client_name" type="text" maxlength="60" placeholder="Ex.: Lucas" required>
             </div>
             <div class="form-row">
-              <label for="chat_ttl">Duração da sala</label>
+              <label for="chat_ttl">Disponibilidade</label>
               <select id="chat_ttl" name="ttl_minutes">
-                <option value="15">15 minutos</option>
-                <option value="30">30 minutos</option>
-                <option value="60" selected>1 hora</option>
+                <option value="0" selected>Permanente (sempre disponível)</option>
+                <option value="60">1 hora</option>
                 <option value="360">6 horas</option>
                 <option value="1440">24 horas</option>
               </select>
             </div>
-            <button class="button sm primary full" type="submit">Criar sala de chat</button>
+            <button class="button sm primary full" type="submit">Criar conversa</button>
           </form>
         </details>
+
+        <div class="chat-search-wrap">
+          <input class="chat-sidebar-search" type="search" placeholder="🔍 Buscar conversa..." data-chat-search>
+        </div>
 
         <div class="chat-thread-list" data-chat-sidebar>
           ${sidebarHtml}
@@ -1413,45 +1536,96 @@ function renderAdminChatPage(
   });
 }
 
-function renderCustomerChatPage(room, errorMsg = "") {
+function renderCustomerChatPage(room, errorMsg = "", settingsObj = null, adminAvatarUrl = "") {
   const roomPath = `/chat/${room.token}`;
+  const adminName = (settingsObj && settingsObj.adminProfileName) || "Atendimento · App Natal";
+  const adminBio = (settingsObj && settingsObj.adminProfileBio) || "Disponível para pedidos, dúvidas e ligações.";
+  const clientName = room.clientName || "Cliente";
+  const clientBio = room.clientBio || "Olá! Estou usando o App Natal";
+  const clientAvatarUrl = room.clientPhotoObj ? `/img/profile/chat/${room.token}` : "";
   const errorBanner = errorMsg
     ? `<div class="alert alert-error" role="alert">${escapeHtml(errorMsg)}</div>`
     : "";
   const adminOnline = Date.now() - (room.lastAdminSeenAt || 0) < 20000;
+  const adminPresenceText = adminOnline ? "● Online agora" : formatLastSeenUtc(room.lastAdminSeenAt);
+  const availText = room.expiresAt === null ? "Sempre disponível" : formatRemaining(room.expiresAt - Date.now());
+  const emojiStripHtml = ["😀", "😂", "😍", "🔥", "🙏", "❤️", "👍", "🎉", "✅", "🎄"]
+    .map((em) => `<button class="emoji-chip" type="button" data-emoji-insert="${em}">${em}</button>`)
+    .join("");
 
   return renderLayout(
-    "Chat · App Natal",
+    `Chat · ${adminName}`,
     `<section class="panel chat-customer-panel">
       <div class="chat-window">
         <div class="chat-window-head">
           <div class="chat-peer">
-            <img class="brand-logo" src="/assets/logo.svg" alt="" width="34" height="34">
+            ${renderAvatarHtml(adminName, adminAvatarUrl)}
             <div>
-              <strong>Atendimento · App Natal</strong>
+              <strong>${escapeHtml(adminName)}</strong>
               <div class="chat-peer-sub">
-                <span class="peer-presence${adminOnline ? " online" : ""}" data-peer-presence>${adminOnline ? "● Online agora" : "Atendimento"}</span> ·
+                <span class="peer-presence${adminOnline ? " online" : ""}" data-peer-presence>${escapeHtml(adminPresenceText)}</span> ·
                 ${room.orderCode ? `<code>${escapeHtml(room.orderCode)}</code> · ` : ""}
-                <span class="badge"><span class="status-dot" aria-hidden="true"></span><span data-chat-remaining>${formatRemaining(room.expiresAt - Date.now())}</span></span>
+                <span class="muted-small" data-chat-remaining>${escapeHtml(availText)}</span>
               </div>
             </div>
           </div>
           <div class="card-actions-inline">
-            <button class="button sm primary" type="button" data-call-start="audio" data-call-token="${escapeHtml(room.token)}" data-call-peer="Atendimento" title="Ligação de voz">📞 Voz</button>
-            <button class="button sm primary" type="button" data-call-start="video" data-call-token="${escapeHtml(room.token)}" data-call-peer="Atendimento" title="Chamada de vídeo">📹 Vídeo</button>
+            <button class="button sm primary" type="button" data-call-start="audio" data-call-token="${escapeHtml(room.token)}" data-call-peer="${escapeHtml(adminName)}" data-call-avatar="${escapeHtml(adminAvatarUrl)}" title="Ligação de voz">📞 Voz</button>
+            <button class="button sm primary" type="button" data-call-start="video" data-call-token="${escapeHtml(room.token)}" data-call-peer="${escapeHtml(adminName)}" data-call-avatar="${escapeHtml(adminAvatarUrl)}" title="Chamada de vídeo em tela cheia">📹 Vídeo</button>
             <button class="button sm" type="button" data-sound-toggle aria-pressed="true">Som: ON</button>
           </div>
+        </div>
+
+        <div class="chat-subbar">
+          <details class="chat-info-drawer">
+            <summary>👤 Meu perfil (${escapeHtml(clientName)}) & Info</summary>
+            <div class="profile-split">
+              <div class="contact-profile-card">
+                ${renderAvatarHtml(adminName, adminAvatarUrl, "avatar-lg")}
+                <div class="contact-profile-meta">
+                  <strong>${escapeHtml(adminName)}</strong>
+                  <span class="muted-small">${escapeHtml(adminBio)}</span>
+                </div>
+              </div>
+              <form class="order-form compact-form" method="POST" action="${escapeHtml(roomPath)}/perfil">
+                <input type="hidden" name="csrf" value="${escapeHtml(room.clientCsrf)}">
+                <input type="hidden" name="profile_photo" value="" data-prod-photo-input>
+                <div class="inline-pair">
+                  <div class="form-row">
+                    <label for="cli_prof_name">Seu nome</label>
+                    <input id="cli_prof_name" name="profile_name" type="text" maxlength="60" value="${escapeHtml(clientName)}" required>
+                  </div>
+                  <div class="form-row">
+                    <label for="cli_prof_bio">Seu recado</label>
+                    <input id="cli_prof_bio" name="profile_bio" type="text" maxlength="140" value="${escapeHtml(clientBio)}">
+                  </div>
+                </div>
+                <div class="form-row">
+                  <label for="cli_prof_photo">Sua foto de perfil (aparece quando você mandar mensagem ou ligar)</label>
+                  <input id="cli_prof_photo" type="file" accept="image/jpeg,image/png,image/webp" data-prod-photo-file>
+                  <span class="muted-small" data-prod-photo-status></span>
+                </div>
+                ${clientAvatarUrl ? `<label class="check-pill"><input type="checkbox" name="remove_photo" value="1"><span>Remover minha foto atual</span></label>` : ""}
+                <button class="button sm primary" type="submit">Salvar meu perfil</button>
+              </form>
+            </div>
+          </details>
+          <input class="chat-msg-search" type="search" placeholder="🔍 Buscar mensagens..." data-msg-search>
         </div>
 
         ${errorBanner}
 
         <div class="chat-messages" data-chat-messages data-msg-count="${room.messages.length}">
-          ${renderChatMessagesHtml(room.messages, "client", room.token, null, room.clientCsrf)}
+          ${renderChatMessagesHtml(room.messages, "client", room.token, null, room.clientCsrf, adminName)}
         </div>
 
         <div class="typing-indicator" data-typing-indicator hidden>
           <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-          <span>Atendimento digitando...</span>
+          <span>${escapeHtml(adminName)} digitando...</span>
+        </div>
+
+        <div class="emoji-bar" aria-label="Emojis rápidos">
+          ${emojiStripHtml}
         </div>
 
         <div class="reply-bar" data-reply-bar hidden>
@@ -2834,6 +3008,7 @@ export function createAppServer(options = {}) {
   const allowLocalPush = Boolean(options.allowLocalPush);
   const vapidPath = options.vapidPath || DEFAULT_VAPID_FILE;
   const pushSubsPath = options.pushSubsPath || DEFAULT_PUSH_SUBS_FILE;
+  const chatsPath = options.chatsPath || DEFAULT_CHATS_FILE;
   const cloudStore = createCloudStore({
     upstashUrl: options.upstashUrl,
     upstashToken: options.upstashToken,
@@ -2849,6 +3024,12 @@ export function createAppServer(options = {}) {
   let appSettings = loadSettings(settingsPath);
   let couponsList = loadCoupons(couponsPath);
   const productImages = new Map();
+  let adminProfileImage = null;
+
+  function rebuildAdminProfileImage() {
+    adminProfileImage = appSettings.adminProfilePhoto ? decodeValidatedImageDataUrl(appSettings.adminProfilePhoto) : null;
+  }
+  rebuildAdminProfileImage();
 
   function rebuildProductImageCache() {
     productImages.clear();
@@ -3043,6 +3224,7 @@ export function createAppServer(options = {}) {
   }
 
   function persistSettings() {
+    rebuildAdminProfileImage();
     try {
       saveSettingsFile(appSettings, settingsPath);
     } catch {
@@ -3088,6 +3270,93 @@ export function createAppServer(options = {}) {
     }
   }
 
+  function serializeChatsForStorage() {
+    const now = Date.now();
+    const out = [];
+    for (const room of activeChats.values()) {
+      if (room.expiresAt !== null && now >= room.expiresAt) continue;
+      out.push({
+        token: room.token,
+        clientCsrf: room.clientCsrf,
+        clientName: room.clientName || "",
+        clientBio: room.clientBio || "",
+        clientPhoto: room.clientPhoto || "",
+        orderCode: room.orderCode || "",
+        pinned: Boolean(room.pinned),
+        permanent: room.expiresAt === null,
+        expiresAt: room.expiresAt,
+        unreadByAdmin: room.unreadByAdmin || 0,
+        lastAdminSeenAt: room.lastAdminSeenAt || 0,
+        lastClientSeenAt: room.lastClientSeenAt || 0,
+        createdAt: room.createdAt || now,
+        updatedAt: room.updatedAt || now,
+        messages: (room.messages || []).slice(-MAX_CHAT_MESSAGES).map((m) => ({
+          id: m.id,
+          sender: m.sender,
+          author: m.author,
+          text: m.text || "",
+          replyTo: m.replyTo || null,
+          reactions: m.reactions || {},
+          seen: Boolean(m.seen),
+          edited: Boolean(m.edited),
+          actionUrl: m.actionUrl || "",
+          actionLabel: m.actionLabel || "",
+          timeUtc: m.timeUtc || "",
+        })),
+      });
+    }
+    return out;
+  }
+
+  function persistChats() {
+    const data = serializeChatsForStorage();
+    cloudStore.saveLocalJson(chatsPath, data);
+    if (cloudStore.enabled) {
+      cloudStore.setJson("chats", data).catch(() => {});
+    }
+  }
+
+  function restoreChatRecord(raw) {
+    if (!raw || !raw.token || activeChats.has(raw.token)) return;
+    const now = Date.now();
+    const isPerm = raw.permanent === true || raw.expiresAt === null || raw.expiresAt === undefined;
+    const expiresAt = isPerm ? null : Number(raw.expiresAt);
+    if (!isPerm && now >= expiresAt) return;
+    let timer = null;
+    if (!isPerm) {
+      const delay = Math.max(1000, expiresAt - now);
+      timer = setTimeout(() => deleteChatRoom(raw.token), delay);
+      if (typeof timer.unref === "function") timer.unref();
+    }
+    const clientPhoto = raw.clientPhoto && decodeValidatedImageDataUrl(raw.clientPhoto) ? raw.clientPhoto : "";
+    const clientPhotoObj = clientPhoto ? decodeValidatedImageDataUrl(clientPhoto) : null;
+    const room = {
+      token: String(raw.token),
+      clientCsrf: String(raw.clientCsrf || crypto.randomBytes(16).toString("base64url")),
+      clientName: String(raw.clientName || "").trim().slice(0, 60),
+      clientBio: String(raw.clientBio || "Olá! Estou usando o App Natal").trim().slice(0, 140),
+      clientPhoto,
+      clientPhotoObj,
+      orderCode: String(raw.orderCode || "").trim().slice(0, 24),
+      pinned: Boolean(raw.pinned),
+      permanent: isPerm,
+      messages: Array.isArray(raw.messages) ? raw.messages.slice(-MAX_CHAT_MESSAGES) : [],
+      images: new Map(),
+      audios: new Map(),
+      activeCall: null,
+      typingAdminUntil: 0,
+      typingClientUntil: 0,
+      lastAdminSeenAt: Number(raw.lastAdminSeenAt || 0),
+      lastClientSeenAt: Number(raw.lastClientSeenAt || 0),
+      unreadByAdmin: Number(raw.unreadByAdmin || 0),
+      createdAt: Number(raw.createdAt || now),
+      updatedAt: Number(raw.updatedAt || now),
+      expiresAt,
+      timer,
+    };
+    activeChats.set(room.token, room);
+  }
+
   async function notifyAdminPush(title, body, tag = "app-natal", url = "/admin") {
     if (pushSubs.length === 0 || !isValidVapidKeys(vapidKeys)) return { sent: 0, total: 0 };
     const subject = publicUrlOverride && publicUrlOverride.startsWith("https://") ? publicUrlOverride : "";
@@ -3121,13 +3390,14 @@ export function createAppServer(options = {}) {
     if (hydrationPromise) return hydrationPromise;
     hydrationPromise = (async () => {
       try {
-        const [remoteCatalog, remoteSettings, remoteCoupons, remoteOrders, remoteVapid, remoteSubs] = await Promise.all([
+        const [remoteCatalog, remoteSettings, remoteCoupons, remoteOrders, remoteVapid, remoteSubs, remoteChats] = await Promise.all([
           cloudStore.getJson("catalog"),
           cloudStore.getJson("settings"),
           cloudStore.getJson("coupons"),
           cloudStore.getJson("orders"),
           cloudStore.getJson("vapid"),
           cloudStore.getJson("push_subs"),
+          cloudStore.getJson("chats"),
         ]);
 
         if (Array.isArray(remoteCatalog) && remoteCatalog.length > 0) {
@@ -3136,6 +3406,10 @@ export function createAppServer(options = {}) {
         }
         if (remoteSettings && typeof remoteSettings === "object" && !Array.isArray(remoteSettings)) {
           appSettings = { ...appSettings, ...remoteSettings };
+          rebuildAdminProfileImage();
+        }
+        if (Array.isArray(remoteChats)) {
+          for (const raw of remoteChats) restoreChatRecord(raw);
         }
         if (Array.isArray(remoteCoupons)) {
           couponsList = remoteCoupons;
@@ -3196,6 +3470,12 @@ export function createAppServer(options = {}) {
   const activeChats = new Map();
   const adminSessions = new Map();
 
+  // Restaura conversas permanentes salvas localmente logo na inicialização
+  const localChats = cloudStore.loadLocalJson(chatsPath, []);
+  if (Array.isArray(localChats)) {
+    for (const raw of localChats) restoreChatRecord(raw);
+  }
+
   // Hub SSE de latência ultrabaixa (<20ms) para chat, pedidos, Pix e ligações WebRTC
   const adminSseClients = new Set();
   const chatSseClients = new Map();
@@ -3246,6 +3526,40 @@ export function createAppServer(options = {}) {
     return changed;
   }
 
+  function editChatMessage(room, msgId, newText, actorRole) {
+    if (!room) return false;
+    const clean = String(newText || "").trim().slice(0, 500);
+    if (!clean) return false;
+    const msg = room.messages.find((m) => m.id === msgId);
+    if (!msg || msg.sender !== actorRole) return false;
+    msg.text = clean;
+    msg.edited = true;
+    room.updatedAt = Date.now();
+    persistChats();
+    broadcastChatEvent(room.token, "chat_update", { reason: "edited", roomToken: room.token });
+    broadcastAdminEvent("chat_update", { reason: "edited", roomToken: room.token });
+    return true;
+  }
+
+  function sortChatsList() {
+    return [...activeChats.values()].sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      return (b.updatedAt || 0) - (a.updatedAt || 0);
+    });
+  }
+
+  function getAdminDisplayName() {
+    return (appSettings.adminProfileName || "Atendimento · App Natal").trim();
+  }
+
+  function getAdminAvatarUrl() {
+    return adminProfileImage ? "/img/profile/admin" : "";
+  }
+
+  function getClientAvatarUrl(room) {
+    return room && room.clientPhotoObj ? `/img/profile/chat/${room.token}` : "";
+  }
+
   function toggleChatReaction(room, msgId, emoji, actorRole) {
     if (!room || !ALLOWED_REACTIONS.has(emoji)) return false;
     const msg = room.messages.find((m) => m.id === msgId);
@@ -3261,6 +3575,7 @@ export function createAppServer(options = {}) {
       msg.reactions[emoji] = [...list, actorRole];
     }
     room.updatedAt = Date.now();
+    persistChats();
     broadcastChatEvent(room.token, "chat_update", { reason: "reaction", roomToken: room.token });
     broadcastAdminEvent("chat_update", { reason: "reaction", roomToken: room.token });
     return true;
@@ -3388,10 +3703,11 @@ export function createAppServer(options = {}) {
   function deleteChatRoom(token) {
     const room = activeChats.get(token);
     if (room) {
-      clearTimeout(room.timer);
+      if (room.timer) clearTimeout(room.timer);
       if (room.images) room.images.clear();
       if (room.audios) room.audios.clear();
       activeChats.delete(token);
+      persistChats();
       broadcastChatEvent(token, "expired", { expired: true });
       const set = chatSseClients.get(token);
       if (set) {
@@ -3407,32 +3723,47 @@ export function createAppServer(options = {}) {
   }
 
   function extendChatRoom(room, addMinutes = 60) {
+    if (!room) return;
+    if (addMinutes === 0 || room.expiresAt === null) {
+      if (room.timer) clearTimeout(room.timer);
+      room.timer = null;
+      room.expiresAt = null;
+      room.permanent = true;
+      persistChats();
+      return;
+    }
     const now = Date.now();
     const base = Math.max(now, room.expiresAt);
     const maxAllowed = now + 48 * 60 * 60 * 1000;
     room.expiresAt = Math.min(maxAllowed, base + addMinutes * 60 * 1000);
-    clearTimeout(room.timer);
+    if (room.timer) clearTimeout(room.timer);
     const delay = Math.max(1000, room.expiresAt - now);
     room.timer = setTimeout(() => deleteChatRoom(room.token), delay);
     if (typeof room.timer.unref === "function") room.timer.unref();
+    persistChats();
   }
 
-  function createChatRoom({ clientName = "", orderCode = "", ttlMinutes = CHAT_DEFAULT_TTL_MINUTES, systemMessage = "" }) {
+  function createChatRoom({ clientName = "", clientBio = "", orderCode = "", ttlMinutes = 0, systemMessage = "" }) {
     purgeAllExpired();
     if (activeChats.size >= MAX_ACTIVE_CHATS) {
       const oldestKey = activeChats.keys().next().value;
       if (oldestKey) deleteChatRoom(oldestKey);
     }
 
-    const parsedMin = Number.isInteger(ttlMinutes) && ttlMinutes >= 1 && ttlMinutes <= 1440 ? ttlMinutes : CHAT_DEFAULT_TTL_MINUTES;
-    const ttlMs = options.overrideChatTtlMs ? Number(options.overrideChatTtlMs) : parsedMin * 60 * 1000;
     const token = crypto.randomBytes(24).toString("base64url");
     const clientCsrf = crypto.randomBytes(16).toString("base64url");
     const now = Date.now();
-    const expiresAt = now + ttlMs;
 
-    const timer = setTimeout(() => deleteChatRoom(token), ttlMs);
-    if (typeof timer.unref === "function") timer.unref();
+    const isPermanent = !options.overrideChatTtlMs && (!Number.isInteger(ttlMinutes) || ttlMinutes <= 0);
+    let expiresAt = null;
+    let timer = null;
+    if (!isPermanent) {
+      const parsedMin = Number.isInteger(ttlMinutes) && ttlMinutes >= 1 && ttlMinutes <= 1440 ? ttlMinutes : CHAT_DEFAULT_TTL_MINUTES;
+      const ttlMs = options.overrideChatTtlMs ? Number(options.overrideChatTtlMs) : parsedMin * 60 * 1000;
+      expiresAt = now + ttlMs;
+      timer = setTimeout(() => deleteChatRoom(token), ttlMs);
+      if (typeof timer.unref === "function") timer.unref();
+    }
 
     const messages = [];
     if (systemMessage) {
@@ -3449,10 +3780,16 @@ export function createAppServer(options = {}) {
       token,
       clientCsrf,
       clientName: String(clientName || "").trim().slice(0, 60),
+      clientBio: String(clientBio || "Olá! Estou usando o App Natal").trim().slice(0, 140),
+      clientPhoto: "",
+      clientPhotoObj: null,
       orderCode: String(orderCode || "").trim().slice(0, 24),
+      pinned: false,
+      permanent: isPermanent,
       messages,
       images: new Map(),
       audios: new Map(),
+      activeCall: null,
       typingAdminUntil: 0,
       typingClientUntil: 0,
       lastAdminSeenAt: 0,
@@ -3464,13 +3801,14 @@ export function createAppServer(options = {}) {
       timer,
     };
     activeChats.set(token, room);
+    persistChats();
     return room;
   }
 
   function getValidChatRoom(token) {
     const room = activeChats.get(token);
     if (!room) return null;
-    if (Date.now() >= room.expiresAt) {
+    if (room.expiresAt !== null && Date.now() >= room.expiresAt) {
       deleteChatRoom(token);
       return null;
     }
@@ -3574,6 +3912,7 @@ export function createAppServer(options = {}) {
       roomToken: room.token,
       msgId: newMsg.id,
     });
+    persistChats();
     return true;
   }
 
@@ -3587,6 +3926,7 @@ export function createAppServer(options = {}) {
     if (removed && removed.audioId && room.audios) {
       room.audios.delete(removed.audioId);
     }
+    persistChats();
     broadcastChatEvent(room.token, "chat_update", { reason: "deleted", roomToken: room.token });
     broadcastAdminEvent("chat_update", { reason: "deleted", roomToken: room.token });
     return true;
@@ -3597,6 +3937,7 @@ export function createAppServer(options = {}) {
     room.images.clear();
     if (room.audios) room.audios.clear();
     room.unreadByAdmin = 0;
+    persistChats();
     broadcastChatEvent(room.token, "chat_update", { reason: "cleared", roomToken: room.token });
     broadcastAdminEvent("chat_update", { reason: "cleared", roomToken: room.token });
   }
@@ -3626,7 +3967,7 @@ export function createAppServer(options = {}) {
       if (now >= o.expiresAt) deleteOrder(code);
     }
     for (const [token, c] of activeChats.entries()) {
-      if (now >= c.expiresAt) deleteChatRoom(token);
+      if (c.expiresAt !== null && now >= c.expiresAt) deleteChatRoom(token);
     }
   }
 
@@ -3731,7 +4072,7 @@ export function createAppServer(options = {}) {
     const chatRoom = createChatRoom({
       clientName: linkLabel,
       orderCode: code,
-      ttlMinutes: 1440,
+      ttlMinutes: 0,
       systemMessage: `Encomenda ${code} confirmada — ${formatOrderItemsInline({ items: orderItems })} · Total: ${formatBrl(total)} (${paymentMethodLabel})`,
     });
 
@@ -3856,6 +4197,40 @@ export function createAppServer(options = {}) {
     }
 
     await ensureHydrated();
+
+    // Foto de perfil do Admin: GET /img/profile/admin
+    if (pathname === "/img/profile/admin" && (method === "GET" || method === "HEAD")) {
+      if (!adminProfileImage) {
+        res.writeHead(404, respHeaders);
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        ...respHeaders,
+        "Content-Type": adminProfileImage.contentType,
+        "Content-Length": String(adminProfileImage.buffer.length),
+      });
+      res.end(method === "HEAD" ? undefined : adminProfileImage.buffer);
+      return;
+    }
+
+    // Foto de perfil de um contato/cliente do chat: GET /img/profile/chat/<token>
+    const profChatImgMatch = /^\/img\/profile\/chat\/([A-Za-z0-9_-]{20,64})$/.exec(pathname);
+    if (profChatImgMatch && (method === "GET" || method === "HEAD")) {
+      const room = getValidChatRoom(profChatImgMatch[1]);
+      if (!room || !room.clientPhotoObj) {
+        res.writeHead(404, respHeaders);
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        ...respHeaders,
+        "Content-Type": room.clientPhotoObj.contentType,
+        "Content-Length": String(room.clientPhotoObj.buffer.length),
+      });
+      res.end(method === "HEAD" ? undefined : room.clientPhotoObj.buffer);
+      return;
+    }
 
     // Foto de produto servida de forma segura pela mesma origem (CSP img-src 'self'): GET /img/prod/<id>
     const prodImgMatch = /^\/img\/prod\/([A-Za-z0-9_-]{2,40})$/.exec(pathname);
@@ -4059,6 +4434,10 @@ export function createAppServer(options = {}) {
       set.add(res);
       markRoomMessagesSeen(room, "client");
       broadcastAdminEvent("presence", { roomToken: room.token, role: "client", online: true });
+      // Se o atendimento já estiver ligando há <45s, entrega a chamada na tela imediatamente!
+      if (room.activeCall && room.activeCall.from === "admin" && Date.now() - room.activeCall.createdAt < 45000) {
+        writeSseEvent(res, "call", room.activeCall);
+      }
       req.on("close", () => {
         const cur = chatSseClients.get(room.token);
         if (cur) {
@@ -4098,15 +4477,23 @@ export function createAppServer(options = {}) {
         return;
       }
       const peerName = room.clientName || (room.orderCode ? `Pedido ${room.orderCode}` : "Cliente");
-      broadcastAdminEvent("call", {
+      const callEventPayload = {
         roomToken: room.token,
         from: "client",
         peerName,
+        peerAvatarUrl: getClientAvatarUrl(room),
         type: sigType,
         callType,
         sdp: sig?.sdp || null,
         candidate: sig?.candidate || null,
-      });
+        createdAt: Date.now(),
+      };
+      if (sigType === "offer") {
+        room.activeCall = callEventPayload;
+      } else if (["answer", "reject", "hangup", "busy"].includes(sigType)) {
+        room.activeCall = null;
+      }
+      broadcastAdminEvent("call", callEventPayload);
       if (sigType === "offer") {
         appendChatMessage(
           room,
@@ -4122,8 +4509,84 @@ export function createAppServer(options = {}) {
         ).catch(() => {});
       } else if (sigType === "hangup") {
         appendChatMessage(room, "system", "Sistema", "Ligação encerrada.");
+      } else if (sigType === "reject") {
+        appendChatMessage(room, "system", "Sistema", "📵 Ligação recusada.");
       }
       sendJson(res, 200, { ok: true }, respHeaders);
+      return;
+    }
+
+    // Atualizar perfil do Cliente no chat: POST /chat/<token>/perfil
+    const chatProfileMatch = /^\/chat\/([A-Za-z0-9_-]{20,64})\/perfil$/.exec(pathname);
+    if (chatProfileMatch && method === "POST") {
+      const room = getValidChatRoom(chatProfileMatch[1]);
+      if (!room) {
+        sendHtml(res, 410, renderChatExpiredPage(), "GET", respHeaders);
+        return;
+      }
+      let params;
+      try {
+        params = await readFormBody(req, MAX_CHAT_BODY_BYTES);
+      } catch {
+        sendHtml(res, 413, renderCustomerChatPage(room, "Foto de perfil muito grande.", appSettings, getAdminAvatarUrl()), "GET", respHeaders);
+        return;
+      }
+      if (!safeEqual(room.clientCsrf, params.get("csrf") || "")) {
+        sendHtml(res, 403, renderCustomerChatPage(room, "Sessão inválida.", appSettings, getAdminAvatarUrl()), "GET", respHeaders);
+        return;
+      }
+      const nextName = (params.get("profile_name") || "").trim().slice(0, 60);
+      const nextBio = (params.get("profile_bio") || "").trim().slice(0, 140);
+      const rawPhoto = (params.get("profile_photo") || "").trim();
+      const removePhoto = params.get("remove_photo") === "1";
+      if (nextName.length >= 1) room.clientName = nextName;
+      room.clientBio = nextBio || "Olá! Estou usando o App Natal";
+      if (removePhoto) {
+        room.clientPhoto = "";
+        room.clientPhotoObj = null;
+      } else if (rawPhoto) {
+        const decoded = decodeValidatedImageDataUrl(rawPhoto);
+        if (decoded) {
+          room.clientPhoto = rawPhoto;
+          room.clientPhotoObj = decoded;
+        }
+      }
+      room.updatedAt = Date.now();
+      persistChats();
+      broadcastAdminEvent("chat_update", { reason: "profile", roomToken: room.token });
+      res.writeHead(303, { ...respHeaders, Location: `/chat/${room.token}` });
+      res.end();
+      return;
+    }
+
+    // Editar própria mensagem pelo Cliente: POST /chat/<token>/edit
+    const chatEditMatch = /^\/chat\/([A-Za-z0-9_-]{20,64})\/edit$/.exec(pathname);
+    if (chatEditMatch && method === "POST") {
+      const room = getValidChatRoom(chatEditMatch[1]);
+      if (!room) {
+        sendJson(res, 410, { expired: true }, respHeaders);
+        return;
+      }
+      try {
+        const params = await readFormBody(req, 4096);
+        if (!safeEqual(room.clientCsrf, params.get("csrf") || "")) {
+          sendJson(res, 403, { ok: false }, respHeaders);
+          return;
+        }
+        editChatMessage(room, (params.get("msg_id") || "").trim(), (params.get("text") || "").trim(), "client");
+      } catch {
+        sendJson(res, 400, { ok: false }, respHeaders);
+        return;
+      }
+      sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          messagesHtml: renderChatMessagesHtml(room.messages, "client", room.token, null, room.clientCsrf, getAdminDisplayName()),
+        },
+        respHeaders
+      );
       return;
     }
 
@@ -4219,13 +4682,14 @@ export function createAppServer(options = {}) {
         200,
         {
           expired: false,
-          remainingText: formatRemaining(room.expiresAt - Date.now()),
+          remainingText: room.expiresAt === null ? "Sempre disponível" : formatRemaining(room.expiresAt - Date.now()),
           otherTyping: Date.now() < (room.typingAdminUntil || 0),
           peerOnline: adminSseClients.size > 0 || Date.now() - (room.lastAdminSeenAt || 0) < 20000,
+          peerLastSeen: formatLastSeenUtc(room.lastAdminSeenAt),
           messageCount: room.messages.length,
           lastMsgId: last ? last.id : "",
           lastSender: last ? last.sender : "",
-          messagesHtml: renderChatMessagesHtml(room.messages, "client", room.token, null, room.clientCsrf),
+          messagesHtml: renderChatMessagesHtml(room.messages, "client", room.token, null, room.clientCsrf, getAdminDisplayName()),
         },
         respHeaders
       );
@@ -4248,7 +4712,7 @@ export function createAppServer(options = {}) {
       }
 
       if (method === "GET" || method === "HEAD") {
-        sendHtml(res, 200, renderCustomerChatPage(room), method, respHeaders);
+        sendHtml(res, 200, renderCustomerChatPage(room, "", appSettings, getAdminAvatarUrl()), method, respHeaders);
         return;
       }
 
@@ -4296,13 +4760,14 @@ export function createAppServer(options = {}) {
             200,
             {
               ok: true,
-              remainingText: formatRemaining(freshRoom.expiresAt - Date.now()),
+              remainingText: freshRoom.expiresAt === null ? "Sempre disponível" : formatRemaining(freshRoom.expiresAt - Date.now()),
               otherTyping: Date.now() < (freshRoom.typingAdminUntil || 0),
               peerOnline: adminSseClients.size > 0 || Date.now() - (freshRoom.lastAdminSeenAt || 0) < 20000,
+              peerLastSeen: formatLastSeenUtc(freshRoom.lastAdminSeenAt),
               messageCount: freshRoom.messages.length,
               lastMsgId: last ? last.id : "",
               lastSender: last ? last.sender : "",
-              messagesHtml: renderChatMessagesHtml(freshRoom.messages, "client", freshRoom.token, null, freshRoom.clientCsrf),
+              messagesHtml: renderChatMessagesHtml(freshRoom.messages, "client", freshRoom.token, null, freshRoom.clientCsrf, getAdminDisplayName()),
             },
             respHeaders
           );
@@ -4659,6 +5124,10 @@ export function createAppServer(options = {}) {
       for (const room of activeChats.values()) {
         room.lastAdminSeenAt = Date.now();
         broadcastChatEvent(room.token, "presence", { role: "admin", online: true });
+        // Se algum cliente estiver chamando há <45s, entrega a ligação recebida na tela imediatamente!
+        if (room.activeCall && room.activeCall.from === "client" && Date.now() - room.activeCall.createdAt < 45000) {
+          writeSseEvent(res, "call", room.activeCall);
+        }
       }
       req.on("close", () => {
         adminSseClients.delete(entry);
@@ -4733,7 +5202,7 @@ export function createAppServer(options = {}) {
       };
 
       if (tab === "chat") {
-        const chatsSorted = [...activeChats.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+        const chatsSorted = sortChatsList();
         const room = selectedChatToken ? getValidChatRoom(selectedChatToken) : null;
         if (room) {
           markRoomMessagesSeen(room, "admin");
@@ -4744,13 +5213,14 @@ export function createAppServer(options = {}) {
             (chatSseClients.get(room.token)?.size || 0) > 0 || Date.now() - (room.lastClientSeenAt || 0) < 20000;
           payload.chat = {
             exists: true,
-            remainingText: `Expira em ${formatRemaining(room.expiresAt - Date.now())}`,
+            remainingText: room.expiresAt === null ? "Sempre disponível" : `Expira em ${formatRemaining(room.expiresAt - Date.now())}`,
             otherTyping: Date.now() < (room.typingClientUntil || 0),
             peerOnline: clientOnline,
+            peerLastSeen: formatLastSeenUtc(room.lastClientSeenAt),
             messageCount: room.messages.length,
             lastMsgId: last ? last.id : "",
             lastSender: last ? last.sender : "",
-            messagesHtml: renderChatMessagesHtml(room.messages, "admin", room.token, adminCtx),
+            messagesHtml: renderChatMessagesHtml(room.messages, "admin", room.token, adminCtx, "", getAdminDisplayName()),
           };
         } else if (selectedChatToken) {
           payload.chat = { exists: false };
@@ -4794,7 +5264,7 @@ export function createAppServer(options = {}) {
 
     // Painel autenticado do Admin (6 páginas separadas, sem limite de tempo)
     const adminMatch =
-      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|exportar-pedidos|exportar-csv|exportar-catalogo|exportar-backup|gerar-link|revogar-link|status-pedido|pagamento-pedido|verificar-pix|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|chat-enviar-link|chat-apagar-msg|chat-reagir|chat-limpar|chat-estender|encerrar-chat|call-signal|adicionar-produto|editar-produto|pausar-produto|remover-produto|importar-catalogo|importar-backup|adicionar-cupom|remover-cupom|salvar-config|toggle-loja|testar-mp|testar-banco|push-inscrever|push-testar|sair))?(?:\/([A-Za-z0-9_-]{20,64}))?$/.exec(
+      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|exportar-pedidos|exportar-csv|exportar-catalogo|exportar-backup|gerar-link|revogar-link|status-pedido|pagamento-pedido|verificar-pix|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|chat-enviar-link|chat-apagar-msg|chat-editar-msg|chat-reagir|chat-fixar|chat-limpar|chat-estender|encerrar-chat|perfil-admin|call-signal|adicionar-produto|editar-produto|pausar-produto|remover-produto|importar-catalogo|importar-backup|adicionar-cupom|remover-cupom|salvar-config|toggle-loja|testar-mp|testar-banco|push-inscrever|push-testar|sair))?(?:\/([A-Za-z0-9_-]{20,64}))?$/.exec(
         pathname
       );
     if (adminMatch) {
@@ -4871,7 +5341,7 @@ export function createAppServer(options = {}) {
         purgeAllExpired();
         const linksList = [...activeLinks.values()].reverse();
         const ordersList = [...storedOrders.values()].reverse();
-        const chatsSorted = [...activeChats.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+        const chatsSorted = sortChatsList();
         const publicOrigin = getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride);
         const lastToken = adminSession.lastCreatedToken;
         const flash = adminSession.flash;
@@ -4887,7 +5357,17 @@ export function createAppServer(options = {}) {
           sendHtml(
             res,
             200,
-            renderAdminChatPage(adminToken, adminSession, counts, chatsSorted, selectedChat, publicOrigin, flash),
+            renderAdminChatPage(
+              adminToken,
+              adminSession,
+              counts,
+              chatsSorted,
+              selectedChat,
+              publicOrigin,
+              flash,
+              appSettings,
+              getAdminAvatarUrl()
+            ),
             method,
             respHeaders
           );
@@ -5010,24 +5490,34 @@ export function createAppServer(options = {}) {
             sendJson(res, 400, { ok: false }, respHeaders);
             return;
           }
-          broadcastChatEvent(room.token, "call", {
+          const adminCallPayload = {
             roomToken: room.token,
             from: "admin",
-            peerName: "Atendimento",
+            peerName: getAdminDisplayName(),
+            peerAvatarUrl: getAdminAvatarUrl(),
             type: sigType,
             callType,
             sdp: sig?.sdp || null,
             candidate: sig?.candidate || null,
-          });
+            createdAt: Date.now(),
+          };
+          if (sigType === "offer") {
+            room.activeCall = adminCallPayload;
+          } else if (["answer", "reject", "hangup", "busy"].includes(sigType)) {
+            room.activeCall = null;
+          }
+          broadcastChatEvent(room.token, "call", adminCallPayload);
           if (sigType === "offer") {
             appendChatMessage(
               room,
               "system",
               "Sistema",
-              `${callType === "video" ? "📹 Chamada de vídeo" : "📞 Ligação de voz"} iniciada pelo Atendimento.`
+              `${callType === "video" ? "📹 Chamada de vídeo" : "📞 Ligação de voz"} iniciada por ${getAdminDisplayName()}.`
             );
           } else if (sigType === "hangup") {
             appendChatMessage(room, "system", "Sistema", "Ligação encerrada.");
+          } else if (sigType === "reject") {
+            appendChatMessage(room, "system", "Sistema", "📵 Ligação recusada.");
           }
           sendJson(res, 200, { ok: true }, respHeaders);
           return;
@@ -5061,7 +5551,7 @@ export function createAppServer(options = {}) {
 
         let params;
         try {
-          const largeActions = new Set(["chat-enviar", "adicionar-produto", "editar-produto", "importar-backup"]);
+          const largeActions = new Set(["chat-enviar", "adicionar-produto", "editar-produto", "importar-backup", "perfil-admin"]);
           const limit = largeActions.has(action) ? MAX_CHAT_BODY_BYTES : MAX_BODY_BYTES;
           params = await readFormBody(req, limit);
         } catch {
@@ -5175,15 +5665,79 @@ export function createAppServer(options = {}) {
 
         if (action === "criar-chat") {
           const clientName = (params.get("client_name") || "").trim().slice(0, 60);
-          const ttlMin = Number.parseInt(params.get("ttl_minutes") || String(CHAT_DEFAULT_TTL_MINUTES), 10);
+          const ttlRaw = params.get("ttl_minutes");
+          const ttlMin = ttlRaw === null || ttlRaw === "" ? 0 : Number.parseInt(ttlRaw, 10);
           const room = createChatRoom({
             clientName: clientName || "Cliente",
-            ttlMinutes: ttlMin,
-            systemMessage: "Sala de chat iniciada. Todas as mensagens ficam apenas em memória temporária.",
+            ttlMinutes: Number.isInteger(ttlMin) ? ttlMin : 0,
+            systemMessage: "Conversa permanente iniciada! Você pode enviar mensagens, fotos, áudios e fazer ligações de voz ou vídeo a qualquer momento.",
           });
           adminSession.flash = { type: "ok", message: `Conversa com "${room.clientName}" criada.` };
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/chat/${room.token}` });
           res.end();
+          return;
+        }
+
+        if (action === "perfil-admin") {
+          const nextName = (params.get("admin_profile_name") || "").trim().slice(0, 60) || "Atendimento · App Natal";
+          const nextBio = (params.get("admin_profile_bio") || "").trim().slice(0, 140) || "Disponível para pedidos e atendimento.";
+          const rawPhoto = (params.get("profile_photo") || "").trim();
+          const removePhoto = params.get("remove_photo") === "1";
+          let nextPhoto = appSettings.adminProfilePhoto || "";
+          if (removePhoto) nextPhoto = "";
+          if (rawPhoto && decodeValidatedImageDataUrl(rawPhoto)) nextPhoto = rawPhoto;
+          appSettings = {
+            ...appSettings,
+            adminProfileName: nextName,
+            adminProfileBio: nextBio,
+            adminProfilePhoto: nextPhoto,
+          };
+          persistSettings();
+          for (const room of activeChats.values()) {
+            broadcastChatEvent(room.token, "chat_update", { reason: "admin_profile", roomToken: room.token });
+          }
+          adminSession.flash = { type: "ok", message: "Seu perfil do WhatsApp/Chat foi atualizado!" };
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/chat` });
+          res.end();
+          return;
+        }
+
+        if (action === "chat-fixar") {
+          const chatToken = (params.get("chat_token") || "").trim();
+          const room = getValidChatRoom(chatToken);
+          if (room) {
+            room.pinned = !Boolean(room.pinned);
+            persistChats();
+            adminSession.flash = {
+              type: "ok",
+              message: room.pinned ? "Conversa fixada no topo!" : "Conversa desafixada.",
+            };
+          }
+          res.writeHead(303, { ...respHeaders, Location: room ? `/admin/${adminToken}/chat/${chatToken}` : `/admin/${adminToken}/chat` });
+          res.end();
+          return;
+        }
+
+        if (action === "chat-editar-msg") {
+          const chatToken = (params.get("chat_token") || "").trim();
+          const msgId = (params.get("msg_id") || "").trim();
+          const text = (params.get("text") || "").trim();
+          const room = getValidChatRoom(chatToken);
+          if (room) {
+            editChatMessage(room, msgId, text, "admin");
+            const adminCtx = { basePath: `/admin/${adminToken}`, csrf: adminSession.csrf };
+            sendJson(
+              res,
+              200,
+              {
+                ok: true,
+                messagesHtml: renderChatMessagesHtml(room.messages, "admin", room.token, adminCtx, "", getAdminDisplayName()),
+              },
+              respHeaders
+            );
+            return;
+          }
+          sendJson(res, 410, { expired: true }, respHeaders);
           return;
         }
 
@@ -5196,7 +5750,7 @@ export function createAppServer(options = {}) {
           const replyToId = (params.get("reply_to") || "").trim();
           const room = getValidChatRoom(chatToken);
           if (room) {
-            appendChatMessage(room, "admin", "Atendimento", msgText, { imageData, audioData, replyToId });
+            appendChatMessage(room, "admin", getAdminDisplayName(), msgText, { imageData, audioData, replyToId });
             room.unreadByAdmin = 0;
           }
           if (isLiveAjax) {
@@ -5204,7 +5758,7 @@ export function createAppServer(options = {}) {
               sendJson(res, 410, { expired: true }, respHeaders);
               return;
             }
-            const chatsSorted = [...activeChats.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+            const chatsSorted = sortChatsList();
             const last = room.messages[room.messages.length - 1];
             const adminCtx = { basePath: `/admin/${adminToken}`, csrf: adminSession.csrf };
             sendJson(
@@ -5212,13 +5766,14 @@ export function createAppServer(options = {}) {
               200,
               {
                 ok: true,
-                remainingText: `Expira em ${formatRemaining(room.expiresAt - Date.now())}`,
+                remainingText: room.expiresAt === null ? "Sempre disponível" : `Expira em ${formatRemaining(room.expiresAt - Date.now())}`,
                 otherTyping: Date.now() < (room.typingClientUntil || 0),
                 peerOnline: (chatSseClients.get(room.token)?.size || 0) > 0 || Date.now() - (room.lastClientSeenAt || 0) < 20000,
+                peerLastSeen: formatLastSeenUtc(room.lastClientSeenAt),
                 messageCount: room.messages.length,
                 lastMsgId: last ? last.id : "",
                 lastSender: last ? last.sender : "",
-                messagesHtml: renderChatMessagesHtml(room.messages, "admin", room.token, adminCtx),
+                messagesHtml: renderChatMessagesHtml(room.messages, "admin", room.token, adminCtx, "", getAdminDisplayName()),
                 sidebarCount: chatsSorted.length,
                 sidebarHtml: renderChatSidebarHtml(adminToken, chatsSorted, chatToken),
                 counts: getAdminCounts(),

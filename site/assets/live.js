@@ -432,6 +432,15 @@
     return audioCtx;
   }
 
+  // Desbloqueia o áudio no primeiro toque/clique para garantir que o toque da ligação sempre toque alto!
+  function unlockAudioOnce() {
+    ensureAudioCtx();
+    window.removeEventListener("pointerdown", unlockAudioOnce);
+    window.removeEventListener("keydown", unlockAudioOnce);
+  }
+  window.addEventListener("pointerdown", unlockAudioOnce, { passive: true });
+  window.addEventListener("keydown", unlockAudioOnce, { passive: true });
+
   function playNotificationChime() {
     if (!soundEnabled) return;
     try {
@@ -481,22 +490,31 @@
   function playRingBurst() {
     if (!soundEnabled) return;
     try {
+      if (navigator.vibrate) navigator.vibrate([320, 140, 320]);
+    } catch {}
+    try {
       const ctx = ensureAudioCtx();
       if (!ctx) return;
       const now = ctx.currentTime;
-      [0, 0.28].forEach(function (offset) {
+      // Toque estilo WhatsApp (duplo trinado nítido e audível)
+      [
+        [0.0, 987.77, 1318.51],
+        [0.24, 987.77, 1318.51],
+        [0.54, 1174.66, 1567.98],
+      ].forEach(function (step) {
+        const t0 = now + step[0];
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
         osc.type = "sine";
-        osc.frequency.setValueAtTime(880, now + offset);
-        osc.frequency.setValueAtTime(1108.73, now + offset + 0.1);
-        gain.gain.setValueAtTime(0.001, now + offset);
-        gain.gain.exponentialRampToValueAtTime(0.08, now + offset + 0.02);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.22);
+        osc.frequency.setValueAtTime(step[1], t0);
+        osc.frequency.setValueAtTime(step[2], t0 + 0.09);
+        gain.gain.setValueAtTime(0.001, t0);
+        gain.gain.exponentialRampToValueAtTime(0.18, t0 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.21);
         osc.connect(gain);
         gain.connect(ctx.destination);
-        osc.start(now + offset);
-        osc.stop(now + offset + 0.23);
+        osc.start(t0);
+        osc.stop(t0 + 0.22);
       });
     } catch {}
   }
@@ -504,7 +522,7 @@
   function startRingtone() {
     stopRingtone();
     playRingBurst();
-    ringtoneTimer = setInterval(playRingBurst, 1900);
+    ringtoneTimer = setInterval(playRingBurst, 1750);
   }
 
   function stopRingtone() {
@@ -512,6 +530,9 @@
       clearInterval(ringtoneTimer);
       ringtoneTimer = null;
     }
+    try {
+      if (navigator.vibrate) navigator.vibrate(0);
+    } catch {}
   }
 
   function showToast(title, text, href, kind) {
@@ -564,13 +585,13 @@
     } catch {}
   }
 
-  function setPeerPresence(online) {
+  function setPeerPresence(online, lastSeenText) {
     if (!presenceEl) return;
     if (online) {
       presenceEl.textContent = "● Online agora";
       presenceEl.classList.add("online");
     } else {
-      presenceEl.textContent = mode === "client-chat" ? "Atendimento" : "Offline";
+      presenceEl.textContent = lastSeenText || (mode === "client-chat" ? "Atendimento" : "Offline");
       presenceEl.classList.remove("online");
     }
   }
@@ -894,9 +915,94 @@
     replyClearBtn.addEventListener("click", clearReplyState);
   }
 
-  // Cliques em Responder (↩) e Reagir com emoji direto nas bolhas do chat
+  // Lightbox de foto em tela cheia
+  const lightboxEl = document.querySelector("[data-photo-lightbox]");
+  const lightboxImgEl = document.querySelector("[data-lightbox-img]");
+  const lightboxCloseBtn = document.querySelector("[data-lightbox-close]");
+  function closeLightbox() {
+    if (lightboxEl) lightboxEl.hidden = true;
+    if (lightboxImgEl) lightboxImgEl.src = "";
+  }
+  if (lightboxCloseBtn) lightboxCloseBtn.addEventListener("click", closeLightbox);
+  if (lightboxEl) {
+    lightboxEl.addEventListener("click", function (ev) {
+      if (ev.target === lightboxEl) closeLightbox();
+    });
+  }
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape") closeLightbox();
+  });
+
+  // Busca ao vivo na lista de conversas (Admin) e dentro das mensagens
+  const chatSearchInput = document.querySelector("[data-chat-search]");
+  if (chatSearchInput && sidebarEl) {
+    chatSearchInput.addEventListener("input", function () {
+      const q = chatSearchInput.value.trim().toLowerCase();
+      sidebarEl.querySelectorAll("[data-thread-search]").forEach(function (el) {
+        const hay = el.dataset.threadSearch || "";
+        el.hidden = Boolean(q && !hay.includes(q));
+      });
+    });
+  }
+
+  const msgSearchInput = document.querySelector("[data-msg-search]");
+  if (msgSearchInput && messagesEl) {
+    msgSearchInput.addEventListener("input", function () {
+      const q = msgSearchInput.value.trim().toLowerCase();
+      messagesEl.querySelectorAll("[data-msg-search-text]").forEach(function (el) {
+        const hay = el.dataset.msgSearchText || "";
+        el.hidden = Boolean(q && !hay.includes(q));
+      });
+    });
+  }
+
+  // Barra de emojis rápidos no compositor
+  document.querySelectorAll("[data-emoji-insert]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const msgInput = chatForm ? chatForm.querySelector('input[name="message"]') : null;
+      if (!msgInput || msgInput.disabled) return;
+      msgInput.value = (msgInput.value || "") + (btn.dataset.emojiInsert || "");
+      msgInput.focus();
+    });
+  });
+
+  // Cliques em Responder (↩), Editar (✏️), Foto tela cheia e Reagir com emoji direto nas bolhas do chat
   if (messagesEl) {
     messagesEl.addEventListener("click", async function (event) {
+      const photoBtn = event.target.closest("[data-lightbox-src]");
+      if (photoBtn && lightboxEl && lightboxImgEl) {
+        lightboxImgEl.src = photoBtn.dataset.lightboxSrc || "";
+        lightboxEl.hidden = false;
+        return;
+      }
+
+      const editBtn = event.target.closest("[data-edit-btn]");
+      if (editBtn) {
+        const currentText = editBtn.dataset.editText || "";
+        const nextText = window.prompt("Editar mensagem:", currentText);
+        if (nextText === null) return;
+        const clean = nextText.trim();
+        if (!clean || clean === currentText) return;
+        try {
+          const params = new URLSearchParams();
+          params.append("csrf", editBtn.dataset.editCsrf || "");
+          params.append("chat_token", editBtn.dataset.editToken || "");
+          params.append("msg_id", editBtn.dataset.editMsg || "");
+          params.append("text", clean);
+          const res = await fetch(editBtn.dataset.editUrl || "", {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded; charset=utf-8", "X-Live": "1" },
+            body: params.toString(),
+            cache: "no-store",
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data.messagesHtml) updateChatMessages(data.messagesHtml, false);
+          }
+        } catch {}
+        return;
+      }
+
       const replyBtn = event.target.closest("[data-reply-btn]");
       if (replyBtn) {
         if (replyHiddenInput) replyHiddenInput.value = replyBtn.dataset.replyId || "";
@@ -1201,7 +1307,7 @@
           return;
         }
         setTypingVisible(Boolean(data.otherTyping));
-        if (data.peerOnline !== undefined) setPeerPresence(Boolean(data.peerOnline));
+        if (data.peerOnline !== undefined) setPeerPresence(Boolean(data.peerOnline), data.peerLastSeen);
         if (data.remainingText && remainingEl) {
           remainingEl.textContent = data.remainingText;
         }
@@ -1232,7 +1338,7 @@
               renderExpiredChatNotice();
             } else {
               setTypingVisible(Boolean(data.chat.otherTyping));
-              if (data.chat.peerOnline !== undefined) setPeerPresence(Boolean(data.chat.peerOnline));
+              if (data.chat.peerOnline !== undefined) setPeerPresence(Boolean(data.chat.peerOnline), data.chat.peerLastSeen);
               if (data.chat.remainingText && remainingEl) {
                 remainingEl.textContent = data.chat.remainingText;
               }
@@ -1291,16 +1397,24 @@
   }
 
   // =========================================================================
-  // Ligações de Voz e Vídeo estilo WhatsApp (WebRTC P2P + Sinalização SSE)
+  // Ligações de Voz e Vídeo em TELA INTEIRA estilo WhatsApp (WebRTC P2P + SSE)
   // =========================================================================
   const callOverlayEl = document.querySelector("[data-call-overlay]");
+  const callMiniBarEl = document.querySelector("[data-call-mini-bar]");
+  const callMiniTextEl = document.querySelector("[data-call-mini-text]");
+  const callMinimizeBtn = document.querySelector("[data-call-minimize]");
   const callVideoStageEl = document.querySelector("[data-call-video-stage]");
   const callRemoteVideoEl = document.querySelector("[data-call-remote-video]");
   const callLocalVideoEl = document.querySelector("[data-call-local-video]");
   const callRemoteAudioEl = document.querySelector("[data-call-remote-audio]");
+  const callCenterStageEl = document.querySelector("[data-call-center-stage]");
   const callAvatarEl = document.querySelector("[data-call-avatar]");
+  const callAvatarImgEl = document.querySelector("[data-call-avatar-img]");
+  const callTopAvatarEl = document.querySelector("[data-call-top-avatar]");
   const callAvatarRingEl = document.querySelector("[data-call-avatar-ring]");
   const callPeerNameEl = document.querySelector("[data-call-peer-name]");
+  const callCenterNameEl = document.querySelector("[data-call-center-name]");
+  const callCenterStatusEl = document.querySelector("[data-call-center-status]");
   const callStateEl = document.querySelector("[data-call-state]");
   const callTimerEl = document.querySelector("[data-call-timer]");
   const callIncomingActionsEl = document.querySelector("[data-call-incoming-actions]");
@@ -1321,6 +1435,7 @@
   let callPc = null;
   let callLocalStream = null;
   let callActiveToken = "";
+  let callPeerDisplay = "Cliente";
   let callTypeActive = "audio";
   let callFacingMode = "user";
   let pendingIncomingOffer = null;
@@ -1351,11 +1466,14 @@
       callTimerEl.textContent = "00:00";
       callTimerEl.hidden = false;
     }
+    if (callMinimizeBtn) callMinimizeBtn.hidden = false;
     callTimerInterval = setInterval(function () {
       const elapsed = Math.floor((Date.now() - callStartMs) / 1000);
       const m = String(Math.floor(elapsed / 60)).padStart(2, "0");
       const s = String(elapsed % 60).padStart(2, "0");
-      if (callTimerEl) callTimerEl.textContent = m + ":" + s;
+      const txt = m + ":" + s;
+      if (callTimerEl) callTimerEl.textContent = txt;
+      if (callMiniTextEl) callMiniTextEl.textContent = "Voltar à ligação (" + callPeerDisplay + ") · " + txt;
     }, 1000);
   }
 
@@ -1365,6 +1483,8 @@
       callTimerInterval = null;
     }
     if (callTimerEl) callTimerEl.hidden = true;
+    if (callMinimizeBtn) callMinimizeBtn.hidden = true;
+    if (callMiniBarEl) callMiniBarEl.hidden = true;
   }
 
   function resetCallUi() {
@@ -1389,10 +1509,12 @@
     if (callLocalVideoEl) callLocalVideoEl.srcObject = null;
     if (callRemoteAudioEl) callRemoteAudioEl.srcObject = null;
     if (callVideoStageEl) callVideoStageEl.hidden = true;
+    if (callCenterStageEl) callCenterStageEl.hidden = false;
     if (callAvatarRingEl) callAvatarRingEl.hidden = false;
     if (callIncomingActionsEl) callIncomingActionsEl.hidden = true;
     if (callActiveActionsEl) callActiveActionsEl.hidden = true;
     if (callOverlayEl) callOverlayEl.hidden = true;
+    if (callMiniBarEl) callMiniBarEl.hidden = true;
     if (callMuteBtn) {
       callMuteBtn.textContent = "🎤 Mudo";
       callMuteBtn.setAttribute("aria-pressed", "false");
@@ -1408,18 +1530,65 @@
     pendingRemoteIce = [];
   }
 
-  function openCallUi(peerName, stateText, isVideo, isIncoming) {
+  function setCallAvatarVisual(peerName, avatarUrl) {
+    const initial = (peerName || "C").trim().slice(0, 1).toUpperCase() || "C";
+    if (callAvatarEl) callAvatarEl.textContent = initial;
+    if (avatarUrl) {
+      if (callAvatarImgEl) {
+        callAvatarImgEl.src = avatarUrl;
+        callAvatarImgEl.hidden = false;
+      }
+      if (callAvatarEl) callAvatarEl.hidden = true;
+      if (callTopAvatarEl) {
+        callTopAvatarEl.src = avatarUrl;
+        callTopAvatarEl.hidden = false;
+      }
+    } else {
+      if (callAvatarImgEl) {
+        callAvatarImgEl.src = "";
+        callAvatarImgEl.hidden = true;
+      }
+      if (callAvatarEl) callAvatarEl.hidden = false;
+      if (callTopAvatarEl) {
+        callTopAvatarEl.src = "";
+        callTopAvatarEl.hidden = true;
+      }
+    }
+  }
+
+  function openCallUi(peerName, stateText, isVideo, isIncoming, avatarUrl) {
     if (!callOverlayEl) return;
+    callPeerDisplay = peerName || "Cliente";
     callOverlayEl.hidden = false;
-    if (callPeerNameEl) callPeerNameEl.textContent = peerName || "Cliente";
-    if (callAvatarEl) callAvatarEl.textContent = (peerName || "C").trim().slice(0, 1).toUpperCase() || "C";
+    if (callMiniBarEl) callMiniBarEl.hidden = true;
+    setCallAvatarVisual(callPeerDisplay, avatarUrl || "");
+    if (callPeerNameEl) callPeerNameEl.textContent = callPeerDisplay;
+    if (callCenterNameEl) callCenterNameEl.textContent = callPeerDisplay;
     if (callStateEl) callStateEl.textContent = stateText;
+    if (callCenterStatusEl) callCenterStatusEl.textContent = stateText;
     if (callIncomingActionsEl) callIncomingActionsEl.hidden = !isIncoming;
     if (callActiveActionsEl) callActiveActionsEl.hidden = isIncoming;
-    if (callVideoStageEl) callVideoStageEl.hidden = !isVideo || isIncoming;
-    if (callAvatarRingEl) callAvatarRingEl.hidden = Boolean(isVideo && !isIncoming);
+    const showVideoNow = Boolean(isVideo && !isIncoming);
+    if (callVideoStageEl) callVideoStageEl.hidden = !showVideoNow;
+    if (callCenterStageEl) callCenterStageEl.hidden = showVideoNow;
+    if (callAvatarRingEl) callAvatarRingEl.hidden = showVideoNow;
     if (callCamBtn) callCamBtn.hidden = !isVideo;
     if (callFlipBtn) callFlipBtn.hidden = !isVideo;
+    if (callMinimizeBtn) callMinimizeBtn.hidden = isIncoming;
+  }
+
+  if (callMinimizeBtn) {
+    callMinimizeBtn.addEventListener("click", function () {
+      if (callOverlayEl) callOverlayEl.hidden = true;
+      if (callMiniBarEl) callMiniBarEl.hidden = false;
+    });
+  }
+
+  if (callMiniBarEl) {
+    callMiniBarEl.addEventListener("click", function () {
+      if (callOverlayEl) callOverlayEl.hidden = false;
+      callMiniBarEl.hidden = true;
+    });
   }
 
   function createPeerConnection(targetToken) {
@@ -1435,6 +1604,7 @@
       if (callTypeActive === "video" && callRemoteVideoEl) {
         callRemoteVideoEl.srcObject = stream;
         if (callVideoStageEl) callVideoStageEl.hidden = false;
+        if (callCenterStageEl) callCenterStageEl.hidden = true;
         if (callAvatarRingEl) callAvatarRingEl.hidden = true;
       } else if (callRemoteAudioEl) {
         callRemoteAudioEl.srcObject = stream;
@@ -1445,7 +1615,9 @@
       const st = pc.connectionState;
       if (st === "connected") {
         stopRingtone();
-        if (callStateEl) callStateEl.textContent = callTypeActive === "video" ? "Em chamada de vídeo" : "Em ligação de voz";
+        const label = callTypeActive === "video" ? "Chamada de vídeo" : "Ligação de voz";
+        if (callStateEl) callStateEl.textContent = label;
+        if (callCenterStatusEl) callCenterStatusEl.textContent = label;
         startCallTimer();
       } else if (st === "failed" || st === "disconnected" || st === "closed") {
         resetCallUi();
@@ -1460,11 +1632,11 @@
     }
     return await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      video: isVideo ? { facingMode: callFacingMode, width: { ideal: 960 }, height: { ideal: 540 } } : false,
+      video: isVideo ? { facingMode: callFacingMode, width: { ideal: 1280 }, height: { ideal: 720 } } : false,
     });
   }
 
-  async function startOutgoingCall(targetToken, peerName, type) {
+  async function startOutgoingCall(targetToken, peerName, type, avatarUrl) {
     if (!targetToken || callPc || pendingIncomingOffer) return;
     if (typeof RTCPeerConnection === "undefined") {
       showToast("Navegador sem suporte", "Este navegador não suporta ligações WebRTC.", "", "warn");
@@ -1473,7 +1645,13 @@
     callActiveToken = targetToken;
     callTypeActive = type === "video" ? "video" : "audio";
     callFacingMode = "user";
-    openCallUi(peerName, callTypeActive === "video" ? "Chamando em vídeo..." : "Chamando por voz...", callTypeActive === "video", false);
+    openCallUi(
+      peerName,
+      callTypeActive === "video" ? "Chamando em vídeo..." : "Chamando por voz...",
+      callTypeActive === "video",
+      false,
+      avatarUrl
+    );
     try {
       callLocalStream = await acquireMedia(callTypeActive === "video");
       if (callTypeActive === "video" && callLocalVideoEl) {
@@ -1504,7 +1682,7 @@
     stopRingtone();
     callActiveToken = incoming.roomToken;
     callTypeActive = incoming.callType === "video" ? "video" : "audio";
-    openCallUi(incoming.peerName, "Conectando...", callTypeActive === "video", false);
+    openCallUi(incoming.peerName, "Conectando...", callTypeActive === "video", false, incoming.peerAvatarUrl || "");
     try {
       callLocalStream = await acquireMedia(callTypeActive === "video");
       if (callTypeActive === "video" && callLocalVideoEl) {
@@ -1544,9 +1722,10 @@
       callTypeActive = sig.callType === "video" ? "video" : "audio";
       openCallUi(
         sig.peerName || "Cliente",
-        callTypeActive === "video" ? "📹 Chamada de vídeo recebida..." : "📞 Ligação de voz recebida...",
+        callTypeActive === "video" ? "📹 Chamada de vídeo recebida" : "📞 Ligação de voz recebida",
         callTypeActive === "video",
-        true
+        true,
+        sig.peerAvatarUrl || ""
       );
       startRingtone();
       return;
@@ -1594,7 +1773,8 @@
       const cType = btn.dataset.callStart || "audio";
       const targetTok = btn.dataset.callToken || chatToken;
       const peer = btn.dataset.callPeer || (mode === "client-chat" ? "Atendimento" : "Cliente");
-      startOutgoingCall(targetTok, peer, cType);
+      const avatar = btn.dataset.callAvatar || "";
+      startOutgoingCall(targetTok, peer, cType, avatar);
     });
   });
 

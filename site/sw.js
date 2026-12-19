@@ -5,7 +5,7 @@
  */
 "use strict";
 
-const CACHE_NAME = "app-natal-shell-v3";
+const CACHE_NAME = "app-natal-shell-v4";
 const SHELL_ASSETS = [
   "/assets/style.css",
   "/assets/live.js",
