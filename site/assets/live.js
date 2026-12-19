@@ -157,38 +157,208 @@
     });
   }
 
+  // Carrinho ao vivo no formulário de pedido do cliente (/pedido/<token>)
+  if (mode === "order-form") {
+    const orderForm = document.querySelector("[data-order-form]");
+    if (orderForm) {
+      const baseDeliveryFee = Number.parseFloat(orderForm.dataset.deliveryFee || "0") || 0;
+      const deliveryLabel = orderForm.dataset.deliveryLabel || "Taxa de entrega";
+      const freeShipMin = Number.parseFloat(orderForm.dataset.freeShipMin || "0") || 0;
+      const minOrder = Number.parseFloat(orderForm.dataset.minOrder || "0") || 0;
+      const couponUrl = orderForm.dataset.couponUrl || "";
+
+      const itemEls = Array.from(orderForm.querySelectorAll("[data-cart-item]"));
+      const countEl = orderForm.querySelector("[data-cart-items-count]");
+      const breakdownEl = orderForm.querySelector("[data-cart-breakdown]");
+      const totalEl = orderForm.querySelector("[data-cart-total]");
+      const hintEl = orderForm.querySelector("[data-cart-hint]");
+      const submitBtn = orderForm.querySelector("[data-cart-submit]");
+      const couponInput = orderForm.querySelector("[data-cart-coupon-input]");
+      const couponApplyBtn = orderForm.querySelector("[data-cart-coupon-apply]");
+      const couponMsgEl = orderForm.querySelector("[data-cart-coupon-msg]");
+
+      let appliedCoupon = null;
+
+      function fmtBrl(val) {
+        return "R$ " + Number(val || 0).toFixed(2).replace(".", ",");
+      }
+
+      function recalcCart() {
+        let totalQty = 0;
+        let subtotal = 0;
+        itemEls.forEach(function (card) {
+          const price = Number.parseFloat(card.dataset.itemPrice || "0") || 0;
+          const sel = card.querySelector("[data-cart-qty]");
+          const qty = sel ? Number.parseInt(sel.value || "0", 10) || 0 : 0;
+          if (qty > 0) {
+            totalQty += qty;
+            subtotal += price * qty;
+          }
+        });
+        subtotal = Math.round(subtotal * 100) / 100;
+
+        let discount = 0;
+        if (appliedCoupon && subtotal > 0) {
+          discount =
+            appliedCoupon.type === "fixed"
+              ? Math.min(subtotal, Number(appliedCoupon.value || 0))
+              : (subtotal * Number(appliedCoupon.value || 0)) / 100;
+          discount = Math.round(Math.max(0, discount) * 100) / 100;
+        }
+
+        const freeShippingReached = baseDeliveryFee > 0 && freeShipMin > 0 && subtotal >= freeShipMin;
+        const deliveryFee = totalQty === 0 ? 0 : freeShippingReached ? 0 : baseDeliveryFee;
+        const total = Math.round(Math.max(0, subtotal - discount + deliveryFee) * 100) / 100;
+
+        if (countEl) {
+          countEl.textContent = totalQty === 1 ? "1 item selecionado" : totalQty + " itens selecionados";
+        }
+        if (breakdownEl) {
+          if (totalQty === 0) {
+            breakdownEl.textContent = "Selecione pelo menos 1 produto acima";
+          } else {
+            const parts = ["Subtotal " + fmtBrl(subtotal)];
+            if (discount > 0) parts.push("Cupom -" + fmtBrl(discount));
+            if (baseDeliveryFee > 0) {
+              parts.push(freeShippingReached ? deliveryLabel + ": Grátis!" : deliveryLabel + " +" + fmtBrl(deliveryFee));
+            }
+            breakdownEl.textContent = parts.join(" · ");
+          }
+        }
+        if (totalEl) totalEl.textContent = fmtBrl(total);
+
+        if (hintEl) {
+          if (minOrder > 0 && subtotal < minOrder) {
+            const diff = Math.max(0, minOrder - subtotal);
+            hintEl.textContent = "Pedido mínimo: " + fmtBrl(minOrder) + " (faltam " + fmtBrl(diff) + ")";
+            hintEl.className = "muted-small live-cart-hint warn";
+            hintEl.hidden = false;
+          } else if (baseDeliveryFee > 0 && freeShipMin > 0 && subtotal > 0 && subtotal < freeShipMin) {
+            const diffShip = Math.max(0, freeShipMin - subtotal);
+            hintEl.textContent = "Faltam " + fmtBrl(diffShip) + " para ganhar Frete Grátis!";
+            hintEl.className = "muted-small live-cart-hint";
+            hintEl.hidden = false;
+          } else if (freeShippingReached) {
+            hintEl.textContent = "Frete Grátis liberado neste pedido!";
+            hintEl.className = "muted-small live-cart-hint ok";
+            hintEl.hidden = false;
+          } else {
+            hintEl.hidden = true;
+          }
+        }
+
+        if (submitBtn) {
+          submitBtn.disabled = totalQty === 0 || (minOrder > 0 && subtotal < minOrder);
+        }
+      }
+
+      async function checkCouponLive() {
+        if (!couponInput || !couponUrl) return;
+        const raw = couponInput.value.trim().toUpperCase();
+        if (!raw) {
+          appliedCoupon = null;
+          if (couponMsgEl) couponMsgEl.textContent = "";
+          recalcCart();
+          return;
+        }
+        try {
+          const res = await fetch(couponUrl + "?code=" + encodeURIComponent(raw), { cache: "no-store" });
+          if (!res.ok) return;
+          const data = await res.json();
+          if (data.valid) {
+            appliedCoupon = { code: data.code, type: data.type, value: data.value };
+          } else {
+            appliedCoupon = null;
+          }
+          if (couponMsgEl) couponMsgEl.textContent = data.message || "";
+          recalcCart();
+        } catch {
+          // Mantém cálculo atual
+        }
+      }
+
+      itemEls.forEach(function (card) {
+        const sel = card.querySelector("[data-cart-qty]");
+        if (sel) sel.addEventListener("change", recalcCart);
+      });
+      if (couponApplyBtn) couponApplyBtn.addEventListener("click", checkCouponLive);
+      if (couponInput) {
+        couponInput.addEventListener("change", checkCouponLive);
+        if (couponInput.value.trim()) checkCouponLive();
+      }
+      recalcCart();
+    }
+    return;
+  }
+
   if (mode === "pix-status" && endpoint) {
     const pendingBox = document.querySelector("[data-pix-pending-box]");
     const paidBox = document.querySelector("[data-pix-paid-box]");
     const titleEl = document.querySelector("[data-receipt-title]");
     const subtitleEl = document.querySelector("[data-receipt-subtitle]");
     const payRowEl = document.querySelector("[data-receipt-payment]");
-    let paidDone = false;
+    const statusRowEl = document.querySelector("[data-receipt-status]");
+    const stepperEl = document.querySelector("[data-track-stepper]");
+    let doneTracking = false;
+
+    function updateStepper(statusIndex) {
+      if (!stepperEl || typeof statusIndex !== "number") return;
+      const steps = stepperEl.querySelectorAll("[data-step-index]");
+      steps.forEach(function (stepEl) {
+        const idx = Number.parseInt(stepEl.dataset.stepIndex || "0", 10);
+        const dotEl = stepEl.querySelector(".track-dot");
+        stepEl.classList.remove("done", "active", "pending");
+        if (idx < statusIndex) {
+          stepEl.classList.add("done");
+          if (dotEl) dotEl.textContent = "✓";
+        } else if (idx === statusIndex) {
+          stepEl.classList.add("active");
+          if (dotEl) dotEl.textContent = String(idx + 1);
+        } else {
+          stepEl.classList.add("pending");
+          if (dotEl) dotEl.textContent = String(idx + 1);
+        }
+      });
+    }
 
     async function checkPixStatus() {
-      if (paidDone || document.hidden) return;
+      if (doneTracking || document.hidden) return;
       try {
         const res = await fetch(endpoint, { cache: "no-store" });
         if (!res.ok) return;
         const data = await res.json();
+        if (data.status && statusRowEl) {
+          statusRowEl.innerHTML = "<strong>" + data.status + "</strong>";
+        }
+        if (typeof data.statusIndex === "number") {
+          updateStepper(data.statusIndex);
+        }
         if (data.paid) {
-          paidDone = true;
           if (pendingBox) pendingBox.hidden = true;
           if (paidBox) paidBox.hidden = false;
-          if (titleEl) titleEl.textContent = "Pagamento confirmado!";
-          if (subtitleEl) {
-            subtitleEl.textContent = "Seu pagamento via Pix foi confirmado e a encomenda já foi liberada automaticamente.";
+          if (titleEl && data.status !== "Concluído") {
+            titleEl.textContent = "Pagamento confirmado!";
+          }
+          if (subtitleEl && data.status === "Em preparo") {
+            subtitleEl.textContent = "Seu pagamento foi confirmado e sua encomenda já está em preparo.";
           }
           if (payRowEl) {
-            payRowEl.innerHTML = "Pix · <strong>Pago</strong>";
+            payRowEl.innerHTML = (data.paymentMethodLabel || "Pix") + " · <strong>Pago</strong>";
           }
+        }
+        if (data.status === "Saiu para entrega" && subtitleEl) {
+          subtitleEl.textContent = "Sua encomenda saiu para entrega!";
+        } else if (data.status === "Concluído") {
+          if (titleEl) titleEl.textContent = "Encomenda concluída!";
+          if (subtitleEl) subtitleEl.textContent = "Encomenda entregue e concluída. Obrigado pela preferência!";
+          doneTracking = true;
         }
       } catch {
         // Tenta novamente no próximo ciclo
       }
     }
 
-    setInterval(checkPixStatus, 3000);
+    setInterval(checkPixStatus, 3500);
     document.addEventListener("visibilitychange", function () {
       if (!document.hidden) checkPixStatus();
     });
@@ -199,6 +369,8 @@
 
   const tab = body.dataset.liveTab || "";
   const chatToken = body.dataset.liveChatToken || "";
+  const statusFilter = body.dataset.liveStatusFilter || "";
+  const searchQuery = body.dataset.liveSearchQuery || "";
   const initialOrdersCount = Number.parseInt(body.dataset.liveOrdersCount || "0", 10) || 0;
 
   const messagesEl = document.querySelector("[data-chat-messages]");
@@ -208,7 +380,9 @@
   const sidebarCountEl = document.querySelector("[data-chat-sidebar-count]");
   const linksListEl = document.querySelector("[data-active-links-list]");
   const linksCountEl = document.querySelector("[data-active-links-count]");
-  const newOrdersBanner = document.getElementById("live-new-orders-banner");
+  const ordersListEl = document.querySelector("[data-orders-list]");
+  const ordersDashboardWrap = document.querySelector("[data-orders-dashboard-wrap]");
+  const ordersFilteredCountEl = document.querySelector("[data-orders-filtered-count]");
   const chatForm = document.querySelector("[data-live-chat-form]");
   const soundToggleBtn = document.querySelector("[data-sound-toggle]");
   const photoFileInput = document.querySelector("[data-photo-file]");
@@ -220,6 +394,8 @@
   let lastMessagesHtml = messagesEl ? messagesEl.innerHTML : "";
   let lastSidebarHtml = sidebarEl ? sidebarEl.innerHTML : "";
   let lastLinksHtml = linksListEl ? linksListEl.innerHTML : "";
+  let lastOrdersSignature = null;
+  let lastOrdersCountSeen = initialOrdersCount;
   let lastSeenMsgId = null;
   let lastSeenUnread = null;
   let soundEnabled = true;
@@ -369,6 +545,105 @@
 
   if (photoClearBtn) {
     photoClearBtn.addEventListener("click", clearSelectedPhoto);
+  }
+
+  // Upload de foto de produto com remoção automática de EXIF/GPS (Admin -> Produtos)
+  const prodPhotoFiles = Array.from(document.querySelectorAll("[data-prod-photo-file]"));
+  prodPhotoFiles.forEach(function (fileInput) {
+    fileInput.addEventListener("change", async function () {
+      const form = fileInput.closest("form");
+      const hiddenInput = form ? form.querySelector("[data-prod-photo-input]") : null;
+      const statusSpan = fileInput.parentElement ? fileInput.parentElement.querySelector("[data-prod-photo-status]") : null;
+      const file = fileInput.files && fileInput.files[0];
+      if (!file || !hiddenInput) {
+        if (hiddenInput) hiddenInput.value = "";
+        if (statusSpan) statusSpan.textContent = "";
+        return;
+      }
+      if (statusSpan) statusSpan.textContent = "Otimizando foto e removendo EXIF...";
+      try {
+        const cleanDataUrl = await stripMetadataAndEncodePhoto(file);
+        hiddenInput.value = cleanDataUrl;
+        const approxKb = Math.round((cleanDataUrl.length * 0.75) / 1024);
+        if (statusSpan) statusSpan.textContent = "Foto pronta (" + approxKb + " KB · sem metadados)";
+      } catch {
+        hiddenInput.value = "";
+        if (statusSpan) statusSpan.textContent = "Não foi possível ler esta imagem.";
+      }
+    });
+  });
+
+  // Ativação de Notificações Push na tela bloqueada (Admin -> Configurações)
+  const pushCard = document.querySelector("[data-push-card]");
+  if (pushCard) {
+    const pushBtn = pushCard.querySelector("[data-push-enable]");
+    const pushStatusEl = pushCard.querySelector("[data-push-status]");
+    const pushGuideEl = pushCard.querySelector("[data-push-guide]");
+    const vapidKey = pushCard.dataset.vapidKey || "";
+    const subscribeUrl = pushCard.dataset.pushSubscribeUrl || "";
+    const pushCsrf = pushCard.dataset.pushCsrf || "";
+
+    function urlBase64ToUint8Array(base64String) {
+      const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+      const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+      const rawData = window.atob(base64);
+      const outputArray = new Uint8Array(rawData.length);
+      for (let i = 0; i < rawData.length; ++i) {
+        outputArray[i] = rawData.charCodeAt(i);
+      }
+      return outputArray;
+    }
+
+    if (pushBtn) {
+      const supported = "Notification" in window && "serviceWorker" in navigator && "PushManager" in window;
+      if (!supported) {
+        pushBtn.disabled = true;
+        if (pushGuideEl) {
+          pushGuideEl.textContent =
+            "No iPhone/iPad, instale o App Natal na Tela de Início pelo Safari e abra pelo ícone instalado para ativar notificações Push.";
+        }
+      } else {
+        pushBtn.addEventListener("click", async function () {
+          pushBtn.disabled = true;
+          try {
+            const perm = await Notification.requestPermission();
+            if (perm !== "granted") {
+              if (pushGuideEl) pushGuideEl.textContent = "Permissão de notificação negada nas configurações do aparelho.";
+              pushBtn.disabled = false;
+              return;
+            }
+            const reg = await navigator.serviceWorker.ready;
+            let sub = await reg.pushManager.getSubscription();
+            if (!sub) {
+              sub = await reg.pushManager.subscribe({
+                userVisibleOnly: true,
+                applicationServerKey: urlBase64ToUint8Array(vapidKey),
+              });
+            }
+            const res = await fetch(subscribeUrl, {
+              method: "POST",
+              headers: { "Content-Type": "application/json; charset=utf-8" },
+              body: JSON.stringify({ csrf: pushCsrf, subscription: sub.toJSON() }),
+              cache: "no-store",
+            });
+            const data = await res.json();
+            if (res.ok && data.ok) {
+              if (pushStatusEl) pushStatusEl.textContent = (data.count || 1) + " aparelho(s) ativo(s)";
+              if (pushGuideEl) {
+                pushGuideEl.textContent = "Notificações Push ativadas! Atualize a página para liberar o botão de teste.";
+              }
+              pushBtn.textContent = "Notificações ativas neste aparelho";
+            } else {
+              if (pushGuideEl) pushGuideEl.textContent = data.error || "Não foi possível salvar a inscrição Push.";
+              pushBtn.disabled = false;
+            }
+          } catch {
+            if (pushGuideEl) pushGuideEl.textContent = "Erro ao ativar Push. Confirme se abriu via HTTPS ou pelo ícone instalado.";
+            pushBtn.disabled = false;
+          }
+        });
+      }
+    }
   }
 
   function updateTabCounts(counts) {
@@ -595,6 +870,10 @@
       if (mode === "admin") {
         const qs = new URLSearchParams({ tab });
         if (chatToken) qs.set("chat", chatToken);
+        if (tab === "encomendas") {
+          if (statusFilter) qs.set("status", statusFilter);
+          if (searchQuery) qs.set("q", searchQuery);
+        }
         url = endpoint + "?" + qs.toString();
       }
 
@@ -663,8 +942,30 @@
             lastLinksHtml = data.activeLinksHtml;
           }
         } else if (tab === "encomendas") {
-          if (newOrdersBanner && data.stats && data.stats.orders > initialOrdersCount) {
-            newOrdersBanner.hidden = false;
+          const currentCount = data.stats ? Number(data.stats.orders || 0) : 0;
+          if (currentCount > lastOrdersCountSeen) {
+            playNotificationChime();
+          }
+          lastOrdersCountSeen = currentCount;
+
+          if (ordersFilteredCountEl && data.ordersFilteredCount !== undefined) {
+            ordersFilteredCountEl.textContent = String(data.ordersFilteredCount);
+          }
+          if (data.ordersSignature !== undefined && data.ordersSignature !== lastOrdersSignature) {
+            const hasOpenDetail = ordersListEl ? Boolean(ordersListEl.querySelector("details[open]")) : false;
+            const activeInside = ordersListEl && document.activeElement && ordersListEl.contains(document.activeElement);
+            if (ordersDashboardWrap && data.ordersDashboardHtml !== undefined) {
+              ordersDashboardWrap.innerHTML = data.ordersDashboardHtml;
+            }
+            if (ordersListEl && data.ordersHtml !== undefined && !hasSelectionInside(ordersListEl) && !hasOpenDetail && !activeInside) {
+              if (lastOrdersSignature !== null && data.ordersSignature.includes(":Pago")) {
+                playNotificationChime();
+              }
+              ordersListEl.innerHTML = data.ordersHtml;
+              lastOrdersSignature = data.ordersSignature;
+            } else if (lastOrdersSignature === null) {
+              lastOrdersSignature = data.ordersSignature;
+            }
           }
         }
       }

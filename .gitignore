@@ -1,5 +1,7 @@
 dist/
 server/.admin-key.json
+server/.vapid-keys.json
+server/.push-subs.json
 __pycache__/
 *.pyc
 .DS_Store

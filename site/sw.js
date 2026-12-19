@@ -5,7 +5,7 @@
  */
 "use strict";
 
-const CACHE_NAME = "app-natal-shell-v1";
+const CACHE_NAME = "app-natal-shell-v2";
 const SHELL_ASSETS = [
   "/assets/style.css",
   "/assets/live.js",
@@ -105,4 +105,53 @@ self.addEventListener("fetch", (event) => {
       )
     );
   }
+});
+
+self.addEventListener("push", (event) => {
+  let payload = {
+    title: "App Natal",
+    body: "Nova atualização no seu painel.",
+    tag: "app-natal",
+    url: "/admin",
+  };
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === "object") {
+        payload = { ...payload, ...parsed };
+      }
+    } catch {
+      const txt = event.data.text();
+      if (txt) payload.body = txt;
+    }
+  }
+  event.waitUntil(
+    self.registration.showNotification(payload.title || "App Natal", {
+      body: payload.body || "",
+      icon: "/assets/icon-192.png",
+      badge: "/assets/icon-192.png",
+      tag: payload.tag || "app-natal",
+      renotify: true,
+      vibrate: [180, 80, 180],
+      data: { url: payload.url || "/admin" },
+    })
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const targetUrl = (event.notification && event.notification.data && event.notification.data.url) || "/admin";
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clientsList) => {
+      for (const client of clientsList) {
+        if (client.url.includes("/admin") && "focus" in client) {
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
+    })
+  );
 });

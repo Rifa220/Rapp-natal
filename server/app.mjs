@@ -15,6 +15,13 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createCloudStore } from "./store.mjs";
+import {
+  generateVapidKeys,
+  isValidVapidKeys,
+  sanitizePushSubscription,
+  sendWebPush,
+} from "./webpush.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, "..");
@@ -23,6 +30,8 @@ const CATALOG_PATH = path.join(__dirname, "catalog.json");
 const SETTINGS_PATH = path.join(__dirname, "settings.json");
 const COUPONS_PATH = path.join(__dirname, "coupons.json");
 const DEFAULT_KEY_FILE = path.join(__dirname, ".admin-key.json");
+const DEFAULT_VAPID_FILE = path.join(__dirname, ".vapid-keys.json");
+const DEFAULT_PUSH_SUBS_FILE = path.join(__dirname, ".push-subs.json");
 
 const HOST = process.env.HOST || "127.0.0.1";
 const PORT = Number(process.env.PORT || 8080);
@@ -89,6 +98,10 @@ function saveCatalogFile(items, catalogPath = CATALOG_PATH) {
 function loadSettings(settingsPath = SETTINGS_PATH) {
   const defaults = {
     appName: "App Natal",
+    storeOpen: true,
+    closedMessage: "Estamos temporariamente fechados no momento. Voltamos em breve!",
+    minOrderValue: 0,
+    freeShippingMin: 0,
     deliveryFee: 0,
     deliveryFeeLabel: "Taxa de entrega",
     whatsappNumber: "",
@@ -677,12 +690,252 @@ function buildOrdersTxtReport(ordersList) {
   return lines.join("\n") + "\n";
 }
 
+function escapeCsvCell(raw) {
+  let str = String(raw ?? "").replace(/\r?\n/g, " ");
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = "'" + str;
+  }
+  if (/[;"\n\r]/.test(str)) {
+    return `"${str.replaceAll('"', '""')}"`;
+  }
+  return str;
+}
+
+function buildOrdersCsvReport(ordersList) {
+  const headers = [
+    "Código",
+    "Data UTC",
+    "Cliente",
+    "Status",
+    "Forma de Pagamento",
+    "Status Pagamento",
+    "Itens",
+    "Subtotal",
+    "Cupom",
+    "Desconto",
+    "Entrega",
+    "Total",
+    "Endereço",
+    "Observações",
+  ];
+  const rows = [headers.map(escapeCsvCell).join(";")];
+  for (const o of ordersList) {
+    rows.push(
+      [
+        o.code,
+        o.createdUtc,
+        o.linkLabel || "",
+        o.status,
+        o.paymentMethodLabel || "Pix",
+        o.paymentStatus || "Pendente",
+        formatOrderItemsInline(o),
+        formatDecimalInput(o.subtotal || 0),
+        o.couponCode || "",
+        formatDecimalInput(o.discount || 0),
+        formatDecimalInput(o.deliveryFee || 0),
+        formatDecimalInput(o.total || 0),
+        o.deliveryAddress || "",
+        o.notes || "",
+      ]
+        .map(escapeCsvCell)
+        .join(";")
+    );
+  }
+  return "\uFEFF" + rows.join("\r\n") + "\r\n";
+}
+
+function computeDeliveryFee(subtotal, settingsObj) {
+  const baseFee = Number(settingsObj?.deliveryFee || 0);
+  const freeMin = Number(settingsObj?.freeShippingMin || 0);
+  if (baseFee <= 0) return 0;
+  if (freeMin > 0 && subtotal >= freeMin) return 0;
+  return Math.round(baseFee * 100) / 100;
+}
+
+function renderOrderTrackingStepper(status) {
+  const currentIdx = Math.max(0, ORDER_STATUSES.indexOf(status));
+  return `<ol class="track-stepper" data-track-stepper aria-label="Andamento da encomenda">
+    ${ORDER_STATUSES.map((st, idx) => {
+      const cls = idx < currentIdx ? "done" : idx === currentIdx ? "active" : "pending";
+      return `<li class="track-step ${cls}" data-step-index="${idx}">
+        <span class="track-dot" aria-hidden="true">${idx < currentIdx ? "✓" : idx + 1}</span>
+        <span class="track-label">${escapeHtml(st)}</span>
+      </li>`;
+    }).join("")}
+  </ol>`;
+}
+
+function renderOrdersFinancialDashboardHtml(ordersList) {
+  if (!ordersList || ordersList.length === 0) return "";
+  const totalRevenue = ordersList.reduce((acc, o) => acc + Number(o.total || 0), 0);
+  const methods = [
+    { key: "pix", label: "Pix", cls: "bar-emerald" },
+    { key: "card", label: "Cartão na entrega", cls: "bar-blue" },
+    { key: "cash", label: "Dinheiro na entrega", cls: "bar-amber" },
+  ];
+  const paymentRows = methods
+    .map((m) => {
+      const subset = ordersList.filter((o) => (o.paymentMethod || "pix") === m.key);
+      const sum = subset.reduce((acc, o) => acc + Number(o.total || 0), 0);
+      const pct = totalRevenue > 0 ? Math.round((sum / totalRevenue) * 100) : 0;
+      return `<div class="chart-row">
+        <div class="chart-row-head">
+          <strong>${escapeHtml(m.label)}</strong>
+          <span class="muted-small">${subset.length} ped. · <strong>${escapeHtml(formatBrl(sum))}</strong> (${pct}%)</span>
+        </div>
+        <progress class="chart-progress ${m.cls}" value="${pct}" max="100"></progress>
+      </div>`;
+    })
+    .join("");
+
+  const statusRows = ORDER_STATUSES.map((st) => {
+    const count = ordersList.filter((o) => o.status === st).length;
+    const pct = ordersList.length > 0 ? Math.round((count / ordersList.length) * 100) : 0;
+    return `<div class="chart-row">
+      <div class="chart-row-head">
+        <span>${escapeHtml(st)}</span>
+        <span class="muted-small"><strong>${count}</strong> (${pct}%)</span>
+      </div>
+      <progress class="chart-progress bar-neutral" value="${pct}" max="100"></progress>
+    </div>`;
+  }).join("");
+
+  return `<section class="panel" data-orders-dashboard>
+    <div class="panel-head">
+      <h2>Dashboard financeiro</h2>
+      <span class="badge badge-neutral">Tempo real</span>
+    </div>
+    <div class="dashboard-grid">
+      <div class="dashboard-block">
+        <h3>Faturamento por pagamento</h3>
+        <div class="chart-list">${paymentRows}</div>
+      </div>
+      <div class="dashboard-block">
+        <h3>Distribuição por status</h3>
+        <div class="chart-list">${statusRows}</div>
+      </div>
+    </div>
+  </section>`;
+}
+
+function renderOrdersCardsHtml(adminToken, adminSession, filteredOrders, hasFilter = false) {
+  const basePath = `/admin/${adminToken}`;
+  if (filteredOrders.length === 0) {
+    return `<div class="empty-state">${
+      hasFilter
+        ? "Nenhuma encomenda encontrada para esse filtro ou busca."
+        : "Nenhuma encomenda recebida ainda. Assim que um cliente confirmar, ela aparece aqui."
+    }</div>`;
+  }
+  return filteredOrders
+    .map((order) => {
+      const orderMsg = buildOrderWhatsAppMessage(order);
+      const orderWaUrl = buildWhatsAppUrl(orderMsg);
+      const itemsSummary = formatOrderItemsInline(order);
+      const isPaid = order.paymentStatus === "Pago";
+      const payBadge = isPaid
+        ? `<span class="badge">Pago</span>`
+        : `<span class="badge badge-amber">Pgto Pendente</span>`;
+      const nextPayStatus = isPaid ? "Pendente" : "Pago";
+      const nextPayLabel = isPaid ? "Marcar Pendente" : "Marcar como Pago";
+      return `
+        <article class="item-card">
+          <div class="item-card-head">
+            <div class="section-heading">
+              <code>${escapeHtml(order.code)}</code>
+              <span class="badge ${statusBadgeClass(order.status)}">${escapeHtml(order.status)}</span>
+              ${payBadge}
+              ${order.linkLabel ? `<span class="badge badge-neutral">${escapeHtml(order.linkLabel)}</span>` : ""}
+              ${order.couponCode ? `<span class="badge badge-blue">Cupom ${escapeHtml(order.couponCode)}</span>` : ""}
+            </div>
+            <span class="muted-small">${escapeHtml(order.createdUtc)}</span>
+          </div>
+          <dl class="summary-list compact">
+            <div>
+              <dt>Itens</dt>
+              <dd>${escapeHtml(itemsSummary)}</dd>
+            </div>
+            ${
+              order.discount > 0
+                ? `<div><dt>Desconto</dt><dd>-${escapeHtml(order.discountFormatted)} (${escapeHtml(order.couponCode)})</dd></div>`
+                : ""
+            }
+            <div>
+              <dt>Total</dt>
+              <dd class="price">${escapeHtml(order.totalFormatted)}${order.deliveryFee > 0 ? ` (entrega ${escapeHtml(order.deliveryFeeFormatted)})` : order.freeShippingApplied ? " (Frete grátis)" : ""}</dd>
+            </div>
+            <div>
+              <dt>Pagamento</dt>
+              <dd>${escapeHtml(order.paymentMethodLabel || "Pix")}${order.cashChangeFor ? ` (troco p/ ${escapeHtml(order.cashChangeFor)})` : ""}</dd>
+            </div>
+            <div>
+              <dt>Entrega</dt>
+              <dd>${escapeHtml(order.deliveryAddress)}</dd>
+            </div>
+            ${
+              order.notes
+                ? `<div><dt>Obs.</dt><dd>${escapeHtml(order.notes)}</dd></div>`
+                : ""
+            }
+          </dl>
+          <details class="inline-editor">
+            <summary>Ver / copiar mensagem do pedido</summary>
+            <pre class="invite-box">${escapeHtml(orderMsg)}</pre>
+          </details>
+          <div class="order-controls">
+            <form class="status-form" method="POST" action="${escapeHtml(basePath)}/status-pedido">
+              <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+              <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
+              <select name="status" aria-label="Status da encomenda">
+                ${ORDER_STATUSES.map(
+                  (st) => `<option value="${escapeHtml(st)}" ${st === order.status ? "selected" : ""}>${escapeHtml(st)}</option>`
+                ).join("")}
+              </select>
+              <button class="button sm" type="submit">Atualizar status</button>
+            </form>
+            <div class="card-actions-inline">
+              ${
+                !isPaid && order.mpPaymentId
+                  ? `<form method="POST" action="${escapeHtml(basePath)}/verificar-pix">
+                      <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+                      <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
+                      <button class="button sm primary" type="submit">Verificar Pix</button>
+                    </form>`
+                  : ""
+              }
+              <form method="POST" action="${escapeHtml(basePath)}/pagamento-pedido">
+                <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+                <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
+                <input type="hidden" name="payment_status" value="${nextPayStatus}">
+                <button class="button sm ${isPaid || order.mpPaymentId ? "" : "primary"}" type="submit">${nextPayLabel}</button>
+              </form>
+              ${order.chatToken ? `<a class="button sm" href="${escapeHtml(basePath)}/chat/${escapeHtml(order.chatToken)}">Abrir Chat</a>` : ""}
+              <a class="button sm" href="${escapeHtml(orderWaUrl)}" target="_blank" rel="noreferrer noopener">WhatsApp</a>
+              <form method="POST" action="${escapeHtml(basePath)}/apagar-pedido">
+                <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+                <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
+                <button class="button sm danger" type="submit">Apagar</button>
+              </form>
+            </div>
+          </div>
+        </article>`;
+    })
+    .join("");
+}
+
 function renderAdminShell(adminToken, adminSession, activeTab, counts, contentHtml, flash = null, extraLive = {}) {
   const basePath = `/admin/${adminToken}`;
   const currentHref = activeTab === "links" ? basePath : `${basePath}/${activeTab}`;
 
+  const isStoreOpen = counts.storeOpen !== false;
   const headerRight = `
-    <span class="badge"><span class="status-dot" aria-hidden="true"></span>Tempo real</span>
+    <form class="inline-form" method="POST" action="${escapeHtml(basePath)}/toggle-loja">
+      <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+      <input type="hidden" name="return_to" value="${escapeHtml(currentHref)}">
+      <button class="store-toggle-btn ${isStoreOpen ? "open" : "closed"}" type="submit" title="Clique para abrir ou fechar a loja">
+        <span class="status-dot" aria-hidden="true"></span>${isStoreOpen ? "Loja Aberta" : "Loja Fechada"}
+      </button>
+    </form>
     <button class="button sm primary pwa-install-btn" type="button" data-pwa-install hidden>Instalar App</button>
     <a class="button sm" href="${escapeHtml(currentHref)}">Atualizar</a>
     <form method="POST" action="${escapeHtml(basePath)}/sair">
@@ -1336,111 +1589,14 @@ function renderAdminOrdersPage(
       ${searchQuery ? `<a class="button sm" href="${escapeHtml(statusFilter ? `${ordersHref}?status=${encodeURIComponent(statusFilter)}` : ordersHref)}">Limpar</a>` : ""}
     </form>`;
 
-  const ordersHtml =
-    filteredOrders.length === 0
-      ? `<div class="empty-state">${
-          statusFilter || searchQuery
-            ? "Nenhuma encomenda encontrada para esse filtro ou busca."
-            : "Nenhuma encomenda recebida ainda. Assim que um cliente confirmar, ela aparece aqui."
-        }</div>`
-      : filteredOrders
-          .map((order) => {
-            const orderMsg = buildOrderWhatsAppMessage(order);
-            const orderWaUrl = buildWhatsAppUrl(orderMsg);
-            const itemsSummary = formatOrderItemsInline(order);
-            const isPaid = order.paymentStatus === "Pago";
-            const payBadge = isPaid
-              ? `<span class="badge">Pago</span>`
-              : `<span class="badge badge-amber">Pgto Pendente</span>`;
-            const nextPayStatus = isPaid ? "Pendente" : "Pago";
-            const nextPayLabel = isPaid ? "Marcar Pendente" : "Marcar como Pago";
-            return `
-        <article class="item-card">
-          <div class="item-card-head">
-            <div class="section-heading">
-              <code>${escapeHtml(order.code)}</code>
-              <span class="badge ${statusBadgeClass(order.status)}">${escapeHtml(order.status)}</span>
-              ${payBadge}
-              ${order.linkLabel ? `<span class="badge badge-neutral">${escapeHtml(order.linkLabel)}</span>` : ""}
-              ${order.couponCode ? `<span class="badge badge-blue">Cupom ${escapeHtml(order.couponCode)}</span>` : ""}
-            </div>
-            <span class="muted-small">${escapeHtml(order.createdUtc)}</span>
-          </div>
-          <dl class="summary-list compact">
-            <div>
-              <dt>Itens</dt>
-              <dd>${escapeHtml(itemsSummary)}</dd>
-            </div>
-            ${
-              order.discount > 0
-                ? `<div><dt>Desconto</dt><dd>-${escapeHtml(order.discountFormatted)} (${escapeHtml(order.couponCode)})</dd></div>`
-                : ""
-            }
-            <div>
-              <dt>Total</dt>
-              <dd class="price">${escapeHtml(order.totalFormatted)}${order.deliveryFee > 0 ? ` (entrega ${escapeHtml(order.deliveryFeeFormatted)})` : ""}</dd>
-            </div>
-            <div>
-              <dt>Pagamento</dt>
-              <dd>${escapeHtml(order.paymentMethodLabel || "Pix")}${order.cashChangeFor ? ` (troco p/ ${escapeHtml(order.cashChangeFor)})` : ""}</dd>
-            </div>
-            <div>
-              <dt>Entrega</dt>
-              <dd>${escapeHtml(order.deliveryAddress)}</dd>
-            </div>
-            ${
-              order.notes
-                ? `<div><dt>Obs.</dt><dd>${escapeHtml(order.notes)}</dd></div>`
-                : ""
-            }
-          </dl>
-          <details class="inline-editor">
-            <summary>Ver / copiar mensagem do pedido</summary>
-            <pre class="invite-box">${escapeHtml(orderMsg)}</pre>
-          </details>
-          <div class="order-controls">
-            <form class="status-form" method="POST" action="${escapeHtml(basePath)}/status-pedido">
-              <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
-              <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
-              <select name="status" aria-label="Status da encomenda">
-                ${ORDER_STATUSES.map(
-                  (st) => `<option value="${escapeHtml(st)}" ${st === order.status ? "selected" : ""}>${escapeHtml(st)}</option>`
-                ).join("")}
-              </select>
-              <button class="button sm" type="submit">Atualizar status</button>
-            </form>
-            <div class="card-actions-inline">
-              ${
-                !isPaid && order.mpPaymentId
-                  ? `<form method="POST" action="${escapeHtml(basePath)}/verificar-pix">
-                      <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
-                      <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
-                      <button class="button sm primary" type="submit">Verificar Pix</button>
-                    </form>`
-                  : ""
-              }
-              <form method="POST" action="${escapeHtml(basePath)}/pagamento-pedido">
-                <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
-                <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
-                <input type="hidden" name="payment_status" value="${nextPayStatus}">
-                <button class="button sm ${isPaid || order.mpPaymentId ? "" : "primary"}" type="submit">${nextPayLabel}</button>
-              </form>
-              ${order.chatToken ? `<a class="button sm" href="${escapeHtml(basePath)}/chat/${escapeHtml(order.chatToken)}">Abrir Chat</a>` : ""}
-              <a class="button sm" href="${escapeHtml(orderWaUrl)}" target="_blank" rel="noreferrer noopener">WhatsApp</a>
-              <form method="POST" action="${escapeHtml(basePath)}/apagar-pedido">
-                <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
-                <input type="hidden" name="order_code" value="${escapeHtml(order.code)}">
-                <button class="button sm danger" type="submit">Apagar</button>
-              </form>
-            </div>
-          </div>
-        </article>`;
-          })
-          .join("");
+  const avgTicket = ordersList.length > 0 ? totalRevenue / ordersList.length : 0;
+  const dashboardHtml = renderOrdersFinancialDashboardHtml(ordersList);
+  const ordersHtml = renderOrdersCardsHtml(adminToken, adminSession, filteredOrders, Boolean(statusFilter || searchQuery));
 
   const orderHeaderActions = `
     <div class="card-actions-inline">
-      ${ordersList.length > 0 ? `<a class="button sm" href="${escapeHtml(basePath)}/exportar-pedidos">Baixar relatório (.txt)</a>` : ""}
+      ${ordersList.length > 0 ? `<a class="button sm primary" href="${escapeHtml(basePath)}/exportar-csv">Exportar Excel (.csv)</a>` : ""}
+      ${ordersList.length > 0 ? `<a class="button sm" href="${escapeHtml(basePath)}/exportar-pedidos">Relatório (.txt)</a>` : ""}
       ${
         ordersList.length > 0
           ? `<form method="POST" action="${escapeHtml(basePath)}/limpar-pedidos">
@@ -1452,7 +1608,7 @@ function renderAdminOrdersPage(
     </div>`;
 
   const body = `
-    <section class="stats-grid stats-grid-4" aria-label="Resumo das encomendas">
+    <section class="stats-grid stats-grid-5" aria-label="Resumo das encomendas">
       <div class="stat-card">
         <span class="stat-label">Total de encomendas</span>
         <span class="stat-value" data-stat="orders">${ordersList.length}</span>
@@ -1460,6 +1616,10 @@ function renderAdminOrdersPage(
       <div class="stat-card">
         <span class="stat-label">Novas pendentes</span>
         <span class="stat-value accent" data-stat="newOrders">${newCount}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Ticket médio</span>
+        <span class="stat-value" data-stat="avgTicket">${escapeHtml(formatBrl(avgTicket))}</span>
       </div>
       <div class="stat-card">
         <span class="stat-label">Já recebido (Pago)</span>
@@ -1470,10 +1630,8 @@ function renderAdminOrdersPage(
         <span class="stat-value" data-stat="revenue">${escapeHtml(formatBrl(totalRevenue))}</span>
       </div>
     </section>
-    <div id="live-new-orders-banner" class="live-banner" hidden>
-      <span>Nova encomenda recebida!</span>
-      <a class="button sm primary" href="${escapeHtml(ordersHref)}">Carregar agora</a>
-    </div>
+
+    <div data-orders-dashboard-wrap>${dashboardHtml}</div>
 
     ${rankingHtml}
 
@@ -1481,13 +1639,13 @@ function renderAdminOrdersPage(
       <div class="panel-head">
         <div class="section-heading">
           <h1>Encomendas recebidas</h1>
-          <span class="count-pill">${filteredOrders.length}</span>
+          <span class="count-pill" data-orders-filtered-count>${filteredOrders.length}</span>
         </div>
         ${orderHeaderActions}
       </div>
       ${searchFormHtml}
       ${statusFilterHtml}
-      <div class="stack-list">
+      <div class="stack-list" data-orders-list>
         ${ordersHtml}
       </div>
     </section>`;
@@ -1499,7 +1657,11 @@ function renderAdminOrdersPage(
     counts,
     body,
     flash,
-    { "live-orders-count": String(ordersList.length) }
+    {
+      "live-orders-count": String(ordersList.length),
+      "live-status-filter": statusFilter,
+      "live-search-query": searchQuery,
+    }
   );
 }
 
@@ -1522,19 +1684,30 @@ function renderAdminProductsPage(
               Array.isArray(item.variants) && item.variants.length > 0
                 ? `<div class="variant-tags inline-tags">${item.variants.map((v) => `<span class="variant-tag">${escapeHtml(v)}</span>`).join("")}</div>`
                 : "";
+            const isPaused = Boolean(item.paused);
+            const thumbHtml = item.imageData
+              ? `<img class="prod-thumb" src="/img/prod/${escapeHtml(item.id)}" alt="${escapeHtml(item.name)}" width="56" height="56">`
+              : "";
             return `
-            <article class="item-card">
+            <article class="item-card${isPaused ? " item-card-paused" : ""}">
               <div class="item-card-head">
-                <strong>${escapeHtml(item.name)}</strong>
+                <div class="prod-head-left">
+                  ${thumbHtml}
+                  <div>
+                    <strong>${escapeHtml(item.name)}</strong>
+                    ${isPaused ? `<span class="badge badge-amber">Esgotado / Pausado</span>` : `<span class="badge">Ativo</span>`}
+                  </div>
+                </div>
                 <span class="price">${escapeHtml(item.price)}</span>
               </div>
               <p class="muted-small">${escapeHtml(item.description || "Sem descrição")}</p>
               ${variantsPills}
               <details class="inline-editor">
-                <summary>Editar produto</summary>
+                <summary>Editar produto e foto</summary>
                 <form class="order-form compact-form" method="POST" action="${escapeHtml(basePath)}/editar-produto">
                   <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
                   <input type="hidden" name="product_id" value="${escapeHtml(item.id)}">
+                  <input type="hidden" name="image_data" value="" data-prod-photo-input>
                   <div class="inline-pair">
                     <div class="form-row">
                       <label>Nome</label>
@@ -1553,10 +1726,25 @@ function renderAdminProductsPage(
                     <label>Variações (separadas por vírgula)</label>
                     <input name="variants" type="text" maxlength="180" value="${escapeHtml(variantsText)}" placeholder="Ex.: P, M, G">
                   </div>
+                  <div class="form-row">
+                    <label>Foto do produto (opcional · metadados EXIF removidos automaticamente)</label>
+                    <input type="file" accept="image/jpeg,image/png,image/webp" data-prod-photo-file>
+                    <span class="muted-small" data-prod-photo-status></span>
+                  </div>
+                  ${
+                    item.imageData
+                      ? `<label class="check-pill"><input type="checkbox" name="remove_photo" value="1"><span>Remover foto atual</span></label>`
+                      : ""
+                  }
                   <button class="button sm primary" type="submit">Salvar alterações</button>
                 </form>
               </details>
-              <div class="card-actions">
+              <div class="card-actions-inline">
+                <form method="POST" action="${escapeHtml(basePath)}/pausar-produto">
+                  <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+                  <input type="hidden" name="product_id" value="${escapeHtml(item.id)}">
+                  <button class="button sm ${isPaused ? "primary" : ""}" type="submit">${isPaused ? "Reativar produto" : "Pausar (Esgotado)"}</button>
+                </form>
                 <form method="POST" action="${escapeHtml(basePath)}/remover-produto">
                   <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
                   <input type="hidden" name="product_id" value="${escapeHtml(item.id)}">
@@ -1588,6 +1776,7 @@ function renderAdminProductsPage(
         </div>
         <form class="order-form compact-form" method="POST" action="${escapeHtml(basePath)}/adicionar-produto">
           <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+          <input type="hidden" name="image_data" value="" data-prod-photo-input>
           <div class="inline-pair">
             <div class="form-row">
               <label for="prod_name">Nome do produto</label>
@@ -1605,6 +1794,11 @@ function renderAdminProductsPage(
           <div class="form-row">
             <label for="prod_variants">Variações (opcional, separadas por vírgula)</label>
             <input id="prod_variants" name="variants" type="text" maxlength="180" placeholder="Ex.: P, M, G">
+          </div>
+          <div class="form-row">
+            <label for="prod_photo">Foto do produto (opcional · sem EXIF)</label>
+            <input id="prod_photo" type="file" accept="image/jpeg,image/png,image/webp" data-prod-photo-file>
+            <span class="muted-small" data-prod-photo-status></span>
           </div>
           <button class="button primary" type="submit">Adicionar ao catálogo</button>
         </form>
@@ -1736,13 +1930,17 @@ function renderAdminConfigPage(
   mpEnabled = false,
   publicOrigin = "",
   flash = null,
-  mpDiagnostic = null
+  mpDiagnostic = null,
+  extraMeta = {}
 ) {
   const basePath = `/admin/${adminToken}`;
   const webhookUrl = publicOrigin ? `${publicOrigin}/webhook/mercadopago` : "/webhook/mercadopago";
   const tokenWarn = mpDiagnostic?.tokenWarning || "";
   const lastErr = mpDiagnostic?.lastError || "";
   const lastOk = mpDiagnostic?.lastOkText || "";
+  const vapidPublicKey = extraMeta.vapidPublicKey || "";
+  const pushCount = Number(extraMeta.pushCount || 0);
+  const dbStatus = extraMeta.dbStatus || { enabled: false, lastError: "", lastSyncUtc: "" };
 
   const mpStatusCard = mpEnabled
     ? `<div class="alert ${tokenWarn || lastErr ? "alert-error" : "alert-success"}">
@@ -1763,6 +1961,53 @@ function renderAdminConfigPage(
         <div class="copy-line"><code>${escapeHtml(webhookUrl)}</code></div>
       </div>`;
 
+  const pushCard = `
+      <div class="pwa-card" data-push-card data-vapid-key="${escapeHtml(vapidPublicKey)}" data-push-subscribe-url="${escapeHtml(basePath)}/push-inscrever" data-push-csrf="${escapeHtml(adminSession.csrf)}">
+        <div class="pwa-card-head">
+          <div>
+            <strong>Notificações Push na tela bloqueada (iPhone, Android e PC)</strong>
+            <div class="muted-small">Receba alerta imediato quando chegar novo pedido, Pix pago ou mensagem no chat, mesmo com o app fechado.</div>
+          </div>
+          <span class="badge" data-push-status>${pushCount > 0 ? `${pushCount} aparelho(s) ativo(s)` : "Inativo"}</span>
+        </div>
+        <p class="muted-small pwa-guide-text" data-push-guide>
+          No iPhone, abra o App Natal pelo ícone da Tela de Início (Safari PWA) e toque em Ativar notificações abaixo.
+        </p>
+        <div class="pwa-actions">
+          <button class="button sm primary" type="button" data-push-enable>Ativar notificações neste aparelho</button>
+          ${
+            pushCount > 0
+              ? `<form class="inline-form" method="POST" action="${escapeHtml(basePath)}/push-testar">
+                  <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+                  <button class="button sm" type="submit">Enviar notificação de teste</button>
+                </form>`
+              : ""
+          }
+        </div>
+      </div>`;
+
+  const dbCard = dbStatus.enabled
+    ? `<div class="alert ${dbStatus.lastError ? "alert-error" : "alert-success"}">
+        <strong>Banco de Dados Permanente (Upstash): ATIVO</strong>
+        <div class="muted-small">Catálogo, configurações, cupons, encomendas e notificações Push são salvos na nuvem automaticamente e sobrevivem a reinícios do Render.${dbStatus.lastSyncUtc ? ` Última sincronização: ${escapeHtml(dbStatus.lastSyncUtc)}.` : ""}</div>
+        ${dbStatus.lastError ? `<div class="muted-small mp-diag-line"><strong>Alerta do banco:</strong> ${escapeHtml(dbStatus.lastError)}</div>` : ""}
+        <div class="pwa-actions mp-test-form">
+          <form class="inline-form" method="POST" action="${escapeHtml(basePath)}/testar-banco">
+            <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+            <button class="button sm primary" type="submit">Testar banco agora</button>
+          </form>
+          <a class="button sm" href="${escapeHtml(basePath)}/exportar-backup">Baixar backup completo (.json)</a>
+        </div>
+      </div>`
+    : `<div class="alert alert-info">
+        <strong>Banco de Dados Permanente: modo local/RAM</strong>
+        <div class="muted-small">Para nunca perder catálogo, configurações, cupons ou pedidos quando o Render gratuito reiniciar, crie um banco grátis em <code>upstash.com</code> e adicione no Render as variáveis <code>UPSTASH_REDIS_REST_URL</code> e <code>UPSTASH_REDIS_REST_TOKEN</code>.</div>
+        ${dbStatus.lastError ? `<div class="muted-small mp-diag-line"><strong>Atenção:</strong> ${escapeHtml(dbStatus.lastError)}</div>` : ""}
+        <div class="pwa-actions mp-test-form">
+          <a class="button sm primary" href="${escapeHtml(basePath)}/exportar-backup">Baixar backup completo (.json)</a>
+        </div>
+      </div>`;
+
   const body = `
     <section class="panel panel-medium">
       <h1>Configurações</h1>
@@ -1771,6 +2016,10 @@ function renderAdminConfigPage(
       </p>
 
       ${mpStatusCard}
+
+      ${dbCard}
+
+      ${pushCard}
 
       <div class="pwa-card" data-pwa-card>
         <div class="pwa-card-head">
@@ -1799,14 +2048,38 @@ function renderAdminConfigPage(
 
       <form class="order-form" method="POST" action="${escapeHtml(basePath)}/salvar-config">
         <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+
+        <h2>Funcionamento da Loja e Regras de Entrega</h2>
+        <div class="checkbox-row">
+          <label class="check-pill">
+            <input type="checkbox" name="store_open" value="1" ${settingsObj.storeOpen !== false ? "checked" : ""}>
+            <span>Loja aberta para receber encomendas</span>
+          </label>
+        </div>
+        <div class="form-row">
+          <label for="cfg_closed_msg">Mensagem exibida quando a loja estiver fechada</label>
+          <input id="cfg_closed_msg" name="closed_message" type="text" maxlength="200" value="${escapeHtml(settingsObj.closedMessage || "Estamos temporariamente fechados no momento. Voltamos em breve!")}">
+        </div>
+
         <div class="inline-pair">
           <div class="form-row">
             <label for="cfg_fee_label">Rótulo da taxa</label>
             <input id="cfg_fee_label" name="delivery_fee_label" type="text" maxlength="40" value="${escapeHtml(settingsObj.deliveryFeeLabel)}" required>
           </div>
           <div class="form-row">
-            <label for="cfg_fee">Valor (R$, 0 = grátis)</label>
+            <label for="cfg_fee">Taxa de entrega (R$, 0 = grátis)</label>
             <input id="cfg_fee" name="delivery_fee" type="text" maxlength="15" value="${escapeHtml(formatDecimalInput(settingsObj.deliveryFee))}" required>
+          </div>
+        </div>
+
+        <div class="inline-pair">
+          <div class="form-row">
+            <label for="cfg_min_order">Pedido mínimo (R$, 0 = sem mínimo)</label>
+            <input id="cfg_min_order" name="min_order_value" type="text" maxlength="15" value="${escapeHtml(formatDecimalInput(settingsObj.minOrderValue || 0))}" required>
+          </div>
+          <div class="form-row">
+            <label for="cfg_free_ship">Frete grátis acima de (R$, 0 = desativado)</label>
+            <input id="cfg_free_ship" name="free_shipping_min" type="text" maxlength="15" value="${escapeHtml(formatDecimalInput(settingsObj.freeShippingMin || 0))}" required>
           </div>
         </div>
 
@@ -1862,6 +2135,19 @@ function renderAdminConfigPage(
         </div>
         <button class="button primary" type="submit">Salvar configurações</button>
       </form>
+
+      <hr class="panel-divider">
+      <details class="invite-editor">
+        <summary>Restaurar backup completo (.json)</summary>
+        <form class="order-form compact-form" method="POST" action="${escapeHtml(basePath)}/importar-backup">
+          <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+          <div class="form-row">
+            <label for="full_backup_json">Cole o conteúdo de <code>app-natal-backup.json</code> (catálogo, configurações e cupons)</label>
+            <textarea id="full_backup_json" name="backup_json" rows="5" maxlength="500000" placeholder='{"catalog":[...],"settings":{...},"coupons":[...]}' required></textarea>
+          </div>
+          <button class="button sm primary" type="submit">Restaurar backup completo</button>
+        </form>
+      </details>
     </section>`;
 
   return renderAdminShell(
@@ -1874,9 +2160,26 @@ function renderAdminConfigPage(
   );
 }
 
+function renderStoreClosedPage(settingsObj) {
+  const msg =
+    (settingsObj && settingsObj.closedMessage) ||
+    "Estamos temporariamente fechados no momento. Voltamos em breve!";
+  return renderLayout(
+    "Loja Temporariamente Fechada",
+    `<section class="panel panel-narrow status-card">
+      <div class="status-icon expired" aria-hidden="true">!</div>
+      <h1>Loja temporariamente fechada</h1>
+      <p>${escapeHtml(msg)}</p>
+      <p class="muted-small">Seu link não foi consumido. Assim que reabrirmos dentro do prazo do link, basta recarregar esta página.</p>
+    </section>`,
+    { centered: true }
+  );
+}
+
 function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, errorMsg = "", previous = {}) {
   const remainingMs = Math.max(0, session.expiresAt - Date.now());
   const entryPath = `/pedido/${token}`;
+  const activeCatalog = catalog.filter((item) => !item.paused);
   const addressVal = previous.deliveryAddress || "";
   const notesVal = previous.notes || "";
   const couponVal = previous.couponCode || "";
@@ -1889,11 +2192,14 @@ function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, er
   const prevQtys = previous.quantities || {};
   const prevVars = previous.variants || {};
   const ttlClass = ALLOWED_TTL_MINUTES.has(session.ttlMinutes) ? `ttl-${session.ttlMinutes}m` : "ttl-2m";
+  const deliveryFeeNum = Number(settings.deliveryFee || 0);
+  const freeShipMinNum = Number(settings.freeShippingMin || 0);
+  const minOrderNum = Number(settings.minOrderValue || 0);
 
   const paymentOptionsHtml = enabledPayments
     .map((key) => {
       const descMap = {
-        pix: settings.pixKey ? "Código Copia e Cola gerado na hora" : "Combine a chave Pix no chat do pedido",
+        pix: "QR Code e Copia e Cola gerados na hora",
         card: "Pague na maquininha ao receber",
         cash: "Pague em espécie ao receber",
       };
@@ -1917,62 +2223,80 @@ function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, er
 
   const qtyOptions = Array.from({ length: 21 }, (_, n) => n);
 
-  const optionsHtml = catalog
-    .map((item) => {
-      const selectedQty = Number.parseInt(prevQtys[item.id] ?? (catalog.length === 1 ? "1" : "0"), 10) || 0;
-      const selectedVar = prevVars[item.id] || (Array.isArray(item.variants) && item.variants[0] ? item.variants[0] : "");
+  const optionsHtml =
+    activeCatalog.length === 0
+      ? `<div class="empty-state">Todos os produtos estão temporariamente esgotados.</div>`
+      : activeCatalog
+          .map((item) => {
+            const unitPrice = parsePriceNumber(item);
+            const selectedQty = Number.parseInt(prevQtys[item.id] ?? (activeCatalog.length === 1 ? "1" : "0"), 10) || 0;
+            const selectedVar = prevVars[item.id] || (Array.isArray(item.variants) && item.variants[0] ? item.variants[0] : "");
+            const imgHtml = item.imageData
+              ? `<img class="product-card-img" src="/img/prod/${escapeHtml(item.id)}" alt="${escapeHtml(item.name)}" loading="lazy">`
+              : "";
 
-      const variantSelect =
-        Array.isArray(item.variants) && item.variants.length > 0
-          ? `<div class="mini-field">
-              <label for="var_${escapeHtml(item.id)}">Opção</label>
-              <select id="var_${escapeHtml(item.id)}" name="var_${escapeHtml(item.id)}">
-                ${item.variants
-                  .map(
-                    (v) =>
-                      `<option value="${escapeHtml(v)}" ${v === selectedVar ? "selected" : ""}>${escapeHtml(v)}</option>`
-                  )
-                  .join("")}
-              </select>
-            </div>`
-          : "";
+            const variantSelect =
+              Array.isArray(item.variants) && item.variants.length > 0
+                ? `<div class="mini-field">
+                    <label for="var_${escapeHtml(item.id)}">Opção</label>
+                    <select id="var_${escapeHtml(item.id)}" name="var_${escapeHtml(item.id)}">
+                      ${item.variants
+                        .map(
+                          (v) =>
+                            `<option value="${escapeHtml(v)}" ${v === selectedVar ? "selected" : ""}>${escapeHtml(v)}</option>`
+                        )
+                        .join("")}
+                    </select>
+                  </div>`
+                : "";
 
-      return `
-      <div class="product-card product-card-multi">
-        <div class="product-card-top">
-          <span class="product-name">${escapeHtml(item.name)}</span>
-          <span class="price">${escapeHtml(item.price)}</span>
-        </div>
-        <p class="product-desc product-desc-flush">${escapeHtml(item.description || "")}</p>
-        <div class="product-card-controls">
-          <div class="mini-field">
-            <label for="qty_${escapeHtml(item.id)}">Qtd.</label>
-            <select class="qty-select" id="qty_${escapeHtml(item.id)}" name="qty_${escapeHtml(item.id)}">
-              ${qtyOptions
-                .map(
-                  (n) =>
-                    `<option value="${n}" ${n === selectedQty ? "selected" : ""}>${n === 0 ? "0" : `${n}×`}</option>`
-                )
-                .join("")}
-            </select>
-          </div>
-          ${variantSelect}
-        </div>
-      </div>`;
-    })
-    .join("");
+            return `
+            <div class="product-card product-card-multi" data-cart-item data-item-price="${escapeHtml(unitPrice.toFixed(2))}" data-item-name="${escapeHtml(item.name)}">
+              ${imgHtml}
+              <div class="product-card-top">
+                <span class="product-name">${escapeHtml(item.name)}</span>
+                <span class="price">${escapeHtml(item.price)}</span>
+              </div>
+              <p class="product-desc product-desc-flush">${escapeHtml(item.description || "")}</p>
+              <div class="product-card-controls">
+                <div class="mini-field">
+                  <label for="qty_${escapeHtml(item.id)}">Qtd.</label>
+                  <select class="qty-select" id="qty_${escapeHtml(item.id)}" name="qty_${escapeHtml(item.id)}" data-cart-qty>
+                    ${qtyOptions
+                      .map(
+                        (n) =>
+                          `<option value="${n}" ${n === selectedQty ? "selected" : ""}>${n === 0 ? "0" : `${n}×`}</option>`
+                      )
+                      .join("")}
+                  </select>
+                </div>
+                ${variantSelect}
+              </div>
+            </div>`;
+          })
+          .join("");
 
   const couponFieldHtml = hasActiveCoupons
     ? `<div class="form-row">
         <label for="coupon_code">Cupom de desconto (opcional)</label>
-        <input id="coupon_code" name="coupon_code" type="text" maxlength="24" value="${escapeHtml(couponVal)}" placeholder="Ex.: NATAL10">
+        <div class="coupon-input-row">
+          <input id="coupon_code" name="coupon_code" type="text" maxlength="24" value="${escapeHtml(couponVal)}" placeholder="Ex.: NATAL10" data-cart-coupon-input>
+          <button class="button sm" type="button" data-cart-coupon-apply>Aplicar</button>
+        </div>
+        <span class="muted-small" data-cart-coupon-msg></span>
       </div>`
     : "";
 
-  const deliveryNote =
-    settings.deliveryFee > 0
-      ? `<p class="fee-note">${escapeHtml(settings.deliveryFeeLabel)}: <strong>${escapeHtml(formatBrl(settings.deliveryFee))}</strong> (somada automaticamente ao total)</p>`
-      : "";
+  const rulesNotes = [];
+  if (minOrderNum > 0) rulesNotes.push(`Pedido mínimo: <strong>${escapeHtml(formatBrl(minOrderNum))}</strong>`);
+  if (deliveryFeeNum > 0) {
+    if (freeShipMinNum > 0) {
+      rulesNotes.push(`${escapeHtml(settings.deliveryFeeLabel)}: <strong>${escapeHtml(formatBrl(deliveryFeeNum))}</strong> (grátis acima de <strong>${escapeHtml(formatBrl(freeShipMinNum))}</strong>)`);
+    } else {
+      rulesNotes.push(`${escapeHtml(settings.deliveryFeeLabel)}: <strong>${escapeHtml(formatBrl(deliveryFeeNum))}</strong>`);
+    }
+  }
+  const deliveryNote = rulesNotes.length > 0 ? `<p class="fee-note">${rulesNotes.join(" · ")}</p>` : "";
 
   const errorBanner = errorMsg
     ? `<div class="alert alert-error" role="alert">${escapeHtml(errorMsg)}</div>`
@@ -1997,7 +2321,7 @@ function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, er
 
       ${errorBanner}
 
-      <form class="order-form" method="POST" action="${escapeHtml(entryPath)}">
+      <form class="order-form" method="POST" action="${escapeHtml(entryPath)}" data-order-form data-delivery-fee="${escapeHtml(deliveryFeeNum.toFixed(2))}" data-delivery-label="${escapeHtml(settings.deliveryFeeLabel || "Taxa de entrega")}" data-free-ship-min="${escapeHtml(freeShipMinNum.toFixed(2))}" data-min-order="${escapeHtml(minOrderNum.toFixed(2))}" data-coupon-url="/pedido/${escapeHtml(token)}/cupom">
         <input type="hidden" name="csrf" value="${escapeHtml(session.csrf)}">
 
         <fieldset class="field-group">
@@ -2030,9 +2354,23 @@ function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, er
 
         ${deliveryNote}
 
-        <button class="button primary full" type="submit">Confirmar encomenda</button>
+        <div class="live-cart-bar" data-live-cart>
+          <div class="live-cart-rows">
+            <div class="live-cart-meta">
+              <span data-cart-items-count>0 item(ns)</span>
+              <span class="muted-small" data-cart-breakdown>Selecione os produtos acima</span>
+            </div>
+            <div class="live-cart-total-wrap">
+              <span class="muted-small">Total</span>
+              <strong class="price live-cart-total" data-cart-total>R$ 0,00</strong>
+            </div>
+          </div>
+          <div class="muted-small live-cart-hint" data-cart-hint hidden></div>
+          <button class="button primary full" type="submit" data-cart-submit${activeCatalog.length === 0 ? " disabled" : ""}>Confirmar encomenda</button>
+        </div>
       </form>
-    </section>`
+    </section>`,
+    { liveConfig: { "live-mode": "order-form" } }
   );
 }
 
@@ -2099,15 +2437,14 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
     }
   }
 
-  const receiptLiveConfig =
-    order.mpPaymentId && !isPaid
-      ? {
-          "live-mode": "pix-status",
-          "live-endpoint": `/pedido-status/${order.statusToken}/api`,
-        }
-      : order.pixBrCode
-        ? { "live-mode": "receipt" }
-        : null;
+  const receiptLiveConfig = {
+    "live-mode": "pix-status",
+    "live-endpoint": `/pedido-status/${order.statusToken}/api`,
+  };
+
+  const trackLinkHtml = order.statusToken
+    ? `<a class="button full" href="/pedido-status/${escapeHtml(order.statusToken)}">Link de acompanhamento ao vivo</a>`
+    : "";
 
   return renderLayout(
     "Encomenda Confirmada",
@@ -2118,15 +2455,21 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
         ${
           isPaid
             ? "Seu pagamento via Pix foi confirmado e a encomenda já foi liberada automaticamente."
-            : "Sua encomenda foi registrada e este link temporário foi apagado automaticamente."
+            : "Acompanhe abaixo o andamento da sua encomenda em tempo real."
         }
       </p>
+
+      ${renderOrderTrackingStepper(order.status)}
 
       <div class="receipt-wrap">
         <dl class="summary-list">
           <div>
             <dt>Código</dt>
             <dd><code>${escapeHtml(order.code)}</code></dd>
+          </div>
+          <div>
+            <dt>Status</dt>
+            <dd data-receipt-status><strong>${escapeHtml(order.status)}</strong></dd>
           </div>
           ${itemRowsHtml}
           ${
@@ -2137,7 +2480,9 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
           ${
             order.deliveryFee > 0
               ? `<div><dt>${escapeHtml(order.deliveryFeeLabel)}</dt><dd>${escapeHtml(order.deliveryFeeFormatted)}</dd></div>`
-              : ""
+              : order.freeShippingApplied
+                ? `<div><dt>${escapeHtml(order.deliveryFeeLabel)}</dt><dd><strong>Grátis!</strong></dd></div>`
+                : ""
           }
           <div>
             <dt>Total</dt>
@@ -2162,6 +2507,7 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
 
         <div class="receipt-actions">
           ${order.chatToken ? `<a class="button primary full" href="/chat/${escapeHtml(order.chatToken)}">Abrir chat do pedido</a>` : ""}
+          ${trackLinkHtml}
           <a class="button full" href="${escapeHtml(waUrl)}" target="_blank" rel="noreferrer noopener">${waLabel}</a>
         </div>
       </div>
@@ -2312,6 +2658,15 @@ export function createAppServer(options = {}) {
   const mpWebhookSecret = cleanEnvSecret(options.mpWebhookSecret ?? ENV_MP_WEBHOOK_SECRET);
   const mpPayerEmail = (options.mpPayerEmail ?? ENV_MP_PAYER_EMAIL).trim();
   const mpFetch = options.mpFetch || globalThis.fetch;
+  const pushFetch = options.pushFetch || globalThis.fetch;
+  const allowLocalPush = Boolean(options.allowLocalPush);
+  const vapidPath = options.vapidPath || DEFAULT_VAPID_FILE;
+  const pushSubsPath = options.pushSubsPath || DEFAULT_PUSH_SUBS_FILE;
+  const cloudStore = createCloudStore({
+    upstashUrl: options.upstashUrl,
+    upstashToken: options.upstashToken,
+    fetchImpl: options.storeFetch,
+  });
   const mpTokenWarning = diagnoseMpTokenFormat(mpAccessToken);
   let lastMpError = "";
   let lastMpOkText = "";
@@ -2321,6 +2676,43 @@ export function createAppServer(options = {}) {
   let catalogItems = loadCatalog(catalogPath);
   let appSettings = loadSettings(settingsPath);
   let couponsList = loadCoupons(couponsPath);
+  const productImages = new Map();
+
+  function rebuildProductImageCache() {
+    productImages.clear();
+    for (const item of catalogItems) {
+      if (item && item.id && item.imageData) {
+        const decoded = decodeValidatedImageDataUrl(item.imageData);
+        if (decoded) {
+          productImages.set(item.id, decoded);
+        }
+      }
+    }
+  }
+  rebuildProductImageCache();
+
+  // Carrega ou gera chaves VAPID (Web Push 100% próprio)
+  const envVapidPub = cleanEnvSecret(options.vapidPublicKey ?? process.env.VAPID_PUBLIC_KEY);
+  const envVapidPriv = cleanEnvSecret(options.vapidPrivateKey ?? process.env.VAPID_PRIVATE_KEY);
+  let vapidKeys =
+    isValidVapidKeys({ publicKey: envVapidPub, privateKey: envVapidPriv })
+      ? { publicKey: envVapidPub, privateKey: envVapidPriv }
+      : cloudStore.loadLocalJson(vapidPath, null);
+  if (!isValidVapidKeys(vapidKeys)) {
+    vapidKeys = generateVapidKeys();
+    cloudStore.saveLocalJson(vapidPath, vapidKeys);
+  }
+
+  let pushSubs = [];
+  const localSubs = cloudStore.loadLocalJson(pushSubsPath, []);
+  if (Array.isArray(localSubs)) {
+    for (const raw of localSubs) {
+      const clean = sanitizePushSubscription(raw, allowLocalPush);
+      if (clean && !pushSubs.some((s) => s.endpoint === clean.endpoint)) {
+        pushSubs.push(clean);
+      }
+    }
+  }
 
   async function createMercadoPagoPixCharge(orderCode, amount, clientName, publicOrigin) {
     if (!mpAccessToken || typeof mpFetch !== "function") return null;
@@ -2467,10 +2859,14 @@ export function createAppServer(options = {}) {
   }
 
   function persistCatalog() {
+    rebuildProductImageCache();
     try {
       saveCatalogFile(catalogItems, catalogPath);
     } catch {
       // Mantém em memória caso o ambiente seja somente leitura
+    }
+    if (cloudStore.enabled) {
+      cloudStore.setJson("catalog", catalogItems).catch(() => {});
     }
   }
 
@@ -2480,6 +2876,9 @@ export function createAppServer(options = {}) {
     } catch {
       // Mantém em memória caso o ambiente seja somente leitura
     }
+    if (cloudStore.enabled) {
+      cloudStore.setJson("settings", appSettings).catch(() => {});
+    }
   }
 
   function persistCoupons() {
@@ -2488,6 +2887,130 @@ export function createAppServer(options = {}) {
     } catch {
       // Mantém em memória caso o ambiente seja somente leitura
     }
+    if (cloudStore.enabled) {
+      cloudStore.setJson("coupons", couponsList).catch(() => {});
+    }
+  }
+
+  function persistPushSubs() {
+    cloudStore.saveLocalJson(pushSubsPath, pushSubs);
+    if (cloudStore.enabled) {
+      cloudStore.setJson("push_subs", pushSubs).catch(() => {});
+    }
+  }
+
+  function serializeOrdersForCloud() {
+    const now = Date.now();
+    const out = [];
+    for (const o of storedOrders.values()) {
+      if (now >= o.expiresAt) continue;
+      const { timer: _t, pixQrBuffer: _q, ...plain } = o;
+      out.push(plain);
+    }
+    return out;
+  }
+
+  function persistOrders() {
+    if (cloudStore.enabled) {
+      cloudStore.setJson("orders", serializeOrdersForCloud()).catch(() => {});
+    }
+  }
+
+  async function notifyAdminPush(title, body, tag = "app-natal", url = "/admin") {
+    if (pushSubs.length === 0 || !isValidVapidKeys(vapidKeys)) return { sent: 0, total: 0 };
+    const subject = publicUrlOverride && publicUrlOverride.startsWith("https://") ? publicUrlOverride : "";
+    let sent = 0;
+    let changed = false;
+    const active = [];
+    for (const sub of [...pushSubs]) {
+      const result = await sendWebPush(sub, { title, body, tag, url }, vapidKeys, {
+        fetchImpl: pushFetch,
+        subject,
+      });
+      if (result.ok) {
+        sent++;
+        active.push(sub);
+      } else if (result.expired) {
+        changed = true;
+      } else {
+        active.push(sub);
+      }
+    }
+    if (changed) {
+      pushSubs = active;
+      persistPushSubs();
+    }
+    return { sent, total: active.length };
+  }
+
+  let hydrationPromise = null;
+  function ensureHydrated() {
+    if (!cloudStore.enabled || cloudStore.status.hydrated) return Promise.resolve();
+    if (hydrationPromise) return hydrationPromise;
+    hydrationPromise = (async () => {
+      try {
+        const [remoteCatalog, remoteSettings, remoteCoupons, remoteOrders, remoteVapid, remoteSubs] = await Promise.all([
+          cloudStore.getJson("catalog"),
+          cloudStore.getJson("settings"),
+          cloudStore.getJson("coupons"),
+          cloudStore.getJson("orders"),
+          cloudStore.getJson("vapid"),
+          cloudStore.getJson("push_subs"),
+        ]);
+
+        if (Array.isArray(remoteCatalog) && remoteCatalog.length > 0) {
+          catalogItems = remoteCatalog;
+          rebuildProductImageCache();
+        }
+        if (remoteSettings && typeof remoteSettings === "object" && !Array.isArray(remoteSettings)) {
+          appSettings = { ...appSettings, ...remoteSettings };
+        }
+        if (Array.isArray(remoteCoupons)) {
+          couponsList = remoteCoupons;
+        }
+        if (!isValidVapidKeys({ publicKey: envVapidPub, privateKey: envVapidPriv })) {
+          if (isValidVapidKeys(remoteVapid)) {
+            vapidKeys = remoteVapid;
+            cloudStore.saveLocalJson(vapidPath, vapidKeys);
+          } else {
+            await cloudStore.setJson("vapid", vapidKeys);
+          }
+        }
+        if (Array.isArray(remoteSubs)) {
+          const merged = [];
+          for (const raw of [...remoteSubs, ...pushSubs]) {
+            const clean = sanitizePushSubscription(raw, allowLocalPush);
+            if (clean && !merged.some((s) => s.endpoint === clean.endpoint)) {
+              merged.push(clean);
+            }
+          }
+          pushSubs = merged.slice(-20);
+        }
+        if (Array.isArray(remoteOrders)) {
+          const now = Date.now();
+          for (const raw of remoteOrders) {
+            if (!raw || !raw.code || storedOrders.has(raw.code)) continue;
+            const exp = Number(raw.expiresAt || now + orderTtlMs);
+            if (now >= exp) continue;
+            const delay = Math.max(1000, exp - now);
+            const timer = setTimeout(() => deleteOrder(raw.code), delay);
+            if (typeof timer.unref === "function") timer.unref();
+            const restored = { ...raw, pixQrBuffer: null, timer };
+            storedOrders.set(restored.code, restored);
+            if (restored.statusToken) ordersByStatusToken.set(restored.statusToken, restored);
+            if (restored.mpPaymentId) ordersByMpPaymentId.set(restored.mpPaymentId, restored);
+          }
+        }
+      } catch {
+        // Segue com dados locais caso o banco esteja indisponível momentaneamente
+      } finally {
+        cloudStore.markHydrated();
+      }
+    })();
+    return hydrationPromise;
+  }
+  if (cloudStore.enabled) {
+    ensureHydrated().catch(() => {});
   }
 
   function hasAnyAvailableCoupon() {
@@ -2561,6 +3084,13 @@ export function createAppServer(options = {}) {
         `Pagamento Pix confirmado automaticamente! Encomenda ${order.code} liberada para preparo.`
       );
     }
+    persistOrders();
+    notifyAdminPush(
+      `Pix confirmado · ${order.totalFormatted}`,
+      `Encomenda ${order.code}${order.linkLabel ? ` (${order.linkLabel})` : ""} liberada automaticamente!`,
+      `pix-${order.code}`,
+      "/admin"
+    ).catch(() => {});
     return true;
   }
 
@@ -2700,6 +3230,13 @@ export function createAppServer(options = {}) {
     if (sender === "client") {
       room.typingClientUntil = 0;
       room.unreadByAdmin = (room.unreadByAdmin || 0) + 1;
+      const preview = clean ? clean.slice(0, 90) : "Enviou uma foto";
+      notifyAdminPush(
+        `Chat · ${room.clientName || "Cliente"}`,
+        preview,
+        `chat-${room.token}`,
+        "/admin"
+      ).catch(() => {});
     } else if (sender === "admin") {
       room.typingAdminUntil = 0;
     }
@@ -2734,6 +3271,7 @@ export function createAppServer(options = {}) {
       unreadChats,
       products: catalogItems.length,
       coupons: couponsList.length,
+      storeOpen: appSettings.storeOpen !== false,
     };
   }
 
@@ -2810,7 +3348,9 @@ export function createAppServer(options = {}) {
       persistCoupons();
     }
 
-    const deliveryFee = Number(settings.deliveryFee || 0);
+    const baseDeliveryFee = Number(settings.deliveryFee || 0);
+    const deliveryFee = computeDeliveryFee(subtotal, settings);
+    const freeShippingApplied = baseDeliveryFee > 0 && deliveryFee === 0;
     const total = Math.round(Math.max(0, subtotal - discount + deliveryFee) * 100) / 100;
 
     const code = `PED-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
@@ -2879,6 +3419,7 @@ export function createAppServer(options = {}) {
       discount,
       discountFormatted: formatBrl(discount),
       deliveryFee,
+      freeShippingApplied,
       deliveryFeeLabel: settings.deliveryFeeLabel || "Taxa de entrega",
       deliveryFeeFormatted: formatBrl(deliveryFee),
       total,
@@ -2894,6 +3435,13 @@ export function createAppServer(options = {}) {
     if (mpPaymentId) {
       ordersByMpPaymentId.set(mpPaymentId, order);
     }
+    persistOrders();
+    notifyAdminPush(
+      `Nova encomenda · ${order.totalFormatted}`,
+      `${order.code}${order.linkLabel ? ` (${order.linkLabel})` : ""} · ${order.paymentMethodLabel}`,
+      `order-${order.code}`,
+      "/admin"
+    ).catch(() => {});
     return order;
   }
 
@@ -2958,6 +3506,26 @@ export function createAppServer(options = {}) {
       return;
     }
 
+    await ensureHydrated();
+
+    // Foto de produto servida de forma segura pela mesma origem (CSP img-src 'self'): GET /img/prod/<id>
+    const prodImgMatch = /^\/img\/prod\/([A-Za-z0-9_-]{2,40})$/.exec(pathname);
+    if (prodImgMatch && (method === "GET" || method === "HEAD")) {
+      const imgObj = productImages.get(prodImgMatch[1]);
+      if (!imgObj) {
+        res.writeHead(404, respHeaders);
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        ...respHeaders,
+        "Content-Type": imgObj.contentType,
+        "Content-Length": String(imgObj.buffer.length),
+      });
+      res.end(method === "HEAD" ? undefined : imgObj.buffer);
+      return;
+    }
+
     // Webhook oficial do Mercado Pago: POST /webhook/mercadopago
     if (pathname === "/webhook/mercadopago" && method === "POST") {
       if (!mpAccessToken) {
@@ -3013,7 +3581,7 @@ export function createAppServer(options = {}) {
       return;
     }
 
-    // Status de pagamento em tempo real para a tela do cliente: GET /pedido-status/<statusToken>/api
+    // Status de pagamento e rastreamento em tempo real para a tela do cliente: GET /pedido-status/<statusToken>/api
     const pixStatusMatch = /^\/pedido-status\/([A-Za-z0-9_-]{20,64})\/api$/.exec(pathname);
     if (pixStatusMatch && method === "GET") {
       const order = ordersByStatusToken.get(pixStatusMatch[1]);
@@ -3031,8 +3599,61 @@ export function createAppServer(options = {}) {
           found: true,
           code: order.code,
           status: order.status,
+          statusIndex: Math.max(0, ORDER_STATUSES.indexOf(order.status)),
           paymentStatus: order.paymentStatus,
+          paymentMethodLabel: order.paymentMethodLabel || "Pix",
           paid: order.paymentStatus === "Pago",
+        },
+        respHeaders
+      );
+      return;
+    }
+
+    // Página de acompanhamento ao vivo da encomenda: GET /pedido-status/<statusToken>
+    const trackPageMatch = /^\/pedido-status\/([A-Za-z0-9_-]{20,64})$/.exec(pathname);
+    if (trackPageMatch && (method === "GET" || method === "HEAD")) {
+      const order = ordersByStatusToken.get(trackPageMatch[1]);
+      if (!order) {
+        sendHtml(res, 404, renderNotFoundPage(), method, respHeaders);
+        return;
+      }
+      if (order.paymentStatus !== "Pago" && order.mpPaymentId && method === "GET") {
+        await syncOrderPaymentWithMercadoPago(order, false);
+      }
+      sendHtml(res, 200, renderOrderConfirmedPage(order, appSettings), method, respHeaders);
+      return;
+    }
+
+    // Validação de cupom ao vivo no carrinho do cliente: GET /pedido/<token>/cupom?code=XXX
+    const couponCheckMatch = /^\/pedido\/([A-Za-z0-9_-]{20,64})\/cupom$/.exec(pathname);
+    if (couponCheckMatch && method === "GET") {
+      const session = getValidLink(couponCheckMatch[1]);
+      if (!session) {
+        sendJson(res, 410, { valid: false, message: "Link expirado." }, respHeaders);
+        return;
+      }
+      const qIdx = (req.url || "").indexOf("?");
+      const qParams = qIdx >= 0 ? new URLSearchParams((req.url || "").slice(qIdx + 1)) : new URLSearchParams();
+      const code = normalizeCouponCode(qParams.get("code") || "");
+      if (!code) {
+        sendJson(res, 200, { valid: false, empty: true, message: "" }, respHeaders);
+        return;
+      }
+      const found = couponsList.find((c) => c.code === code);
+      if (!found || (found.maxUses > 0 && (found.usedCount || 0) >= found.maxUses)) {
+        sendJson(res, 200, { valid: false, message: `Cupom "${code}" inválido ou esgotado.` }, respHeaders);
+        return;
+      }
+      const label = found.type === "fixed" ? `-${formatBrl(found.value)}` : `-${found.value}%`;
+      sendJson(
+        res,
+        200,
+        {
+          valid: true,
+          code: found.code,
+          type: found.type,
+          value: Number(found.value || 0),
+          message: `Cupom ${found.code} aplicado (${label})!`,
         },
         respHeaders
       );
@@ -3195,6 +3816,10 @@ export function createAppServer(options = {}) {
       }
 
       if (method === "GET" || method === "HEAD") {
+        if (appSettings.storeOpen === false) {
+          sendHtml(res, 503, renderStoreClosedPage(appSettings), method, respHeaders);
+          return;
+        }
         if (method === "GET") {
           session.views = (session.views || 0) + 1;
         }
@@ -3209,6 +3834,10 @@ export function createAppServer(options = {}) {
       }
 
       if (method === "POST") {
+        if (appSettings.storeOpen === false) {
+          sendHtml(res, 503, renderStoreClosedPage(appSettings), "GET", respHeaders);
+          return;
+        }
         let params;
         try {
           params = await readFormBody(req);
@@ -3267,8 +3896,9 @@ export function createAppServer(options = {}) {
         const variants = {};
         const selectedOrderItems = [];
 
-        // Suporte a múltiplos itens (qty_<id> + var_<id>)
+        // Suporte a múltiplos itens (qty_<id> + var_<id>), ignorando produtos pausados
         for (const item of catalogItems) {
+          if (item.paused) continue;
           const qtyRaw = params.get(`qty_${item.id}`);
           if (qtyRaw !== null) {
             const qty = Number.parseInt(qtyRaw, 10);
@@ -3339,6 +3969,27 @@ export function createAppServer(options = {}) {
               appSettings,
               hasAnyAvailableCoupon(),
               "Escolha a quantidade (pelo menos 1) de um ou mais produtos.",
+              previous
+            ),
+            "GET",
+            respHeaders
+          );
+          return;
+        }
+
+        const minOrderVal = Number(appSettings.minOrderValue || 0);
+        const subtotalCheck = Math.round(selectedOrderItems.reduce((acc, it) => acc + it.lineTotal, 0) * 100) / 100;
+        if (minOrderVal > 0 && subtotalCheck < minOrderVal) {
+          sendHtml(
+            res,
+            400,
+            renderOrderPage(
+              token,
+              freshSession,
+              catalogItems,
+              appSettings,
+              hasAnyAvailableCoupon(),
+              `O pedido mínimo é de ${formatBrl(minOrderVal)} (subtotal atual: ${formatBrl(subtotalCheck)}).`,
               previous
             ),
             "GET",
@@ -3518,6 +4169,7 @@ export function createAppServer(options = {}) {
         .filter((o) => o.paymentStatus === "Pago")
         .reduce((acc, o) => acc + Number(o.total || 0), 0);
       const newOrders = ordersList.filter((o) => o.status === "Novo").length;
+      const avgTicket = ordersList.length > 0 ? totalRevenue / ordersList.length : 0;
       const publicOrigin = getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride);
 
       const payload = {
@@ -3526,6 +4178,7 @@ export function createAppServer(options = {}) {
           links: activeLinks.size,
           orders: ordersList.length,
           newOrders,
+          avgTicket: formatBrl(avgTicket),
           revenue: formatBrl(totalRevenue),
           paidRevenue: formatBrl(paidRevenue),
         },
@@ -3557,6 +4210,31 @@ export function createAppServer(options = {}) {
         const linksList = [...activeLinks.values()].reverse();
         payload.activeLinksCount = linksList.length;
         payload.activeLinksHtml = renderActiveLinksCardsHtml(adminToken, adminSession, linksList, appSettings, publicOrigin);
+      } else if (tab === "encomendas") {
+        const rawStatusFilter = (q.get("status") || "").trim();
+        const statusFilter = ORDER_STATUSES.includes(rawStatusFilter) ? rawStatusFilter : "";
+        const searchQuery = (q.get("q") || "").trim().slice(0, 80);
+        const qNorm = searchQuery.toLowerCase();
+        const filteredOrders = ordersList.filter((o) => {
+          if (statusFilter && o.status !== statusFilter) return false;
+          if (!qNorm) return true;
+          const haystack = [
+            o.code,
+            o.linkLabel,
+            o.deliveryAddress,
+            o.notes,
+            o.couponCode,
+            formatOrderItemsInline(o),
+          ]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
+          return haystack.includes(qNorm);
+        });
+        payload.ordersFilteredCount = filteredOrders.length;
+        payload.ordersSignature = ordersList.map((o) => `${o.code}:${o.status}:${o.paymentStatus}`).join("|");
+        payload.ordersHtml = renderOrdersCardsHtml(adminToken, adminSession, filteredOrders, Boolean(statusFilter || searchQuery));
+        payload.ordersDashboardHtml = renderOrdersFinancialDashboardHtml(ordersList);
       }
 
       sendJson(res, 200, payload, respHeaders);
@@ -3565,7 +4243,7 @@ export function createAppServer(options = {}) {
 
     // Painel autenticado do Admin (6 páginas separadas, sem limite de tempo)
     const adminMatch =
-      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|exportar-pedidos|exportar-catalogo|gerar-link|revogar-link|status-pedido|pagamento-pedido|verificar-pix|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|chat-enviar-link|chat-apagar-msg|chat-limpar|chat-estender|encerrar-chat|adicionar-produto|editar-produto|remover-produto|importar-catalogo|adicionar-cupom|remover-cupom|salvar-config|testar-mp|sair))?(?:\/([A-Za-z0-9_-]{20,64}))?$/.exec(
+      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|exportar-pedidos|exportar-csv|exportar-catalogo|exportar-backup|gerar-link|revogar-link|status-pedido|pagamento-pedido|verificar-pix|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|chat-enviar-link|chat-apagar-msg|chat-limpar|chat-estender|encerrar-chat|adicionar-produto|editar-produto|pausar-produto|remover-produto|importar-catalogo|importar-backup|adicionar-cupom|remover-cupom|salvar-config|toggle-loja|testar-mp|testar-banco|push-inscrever|push-testar|sair))?(?:\/([A-Za-z0-9_-]{20,64}))?$/.exec(
         pathname
       );
     if (adminMatch) {
@@ -3586,6 +4264,39 @@ export function createAppServer(options = {}) {
           ...respHeaders,
           "Content-Type": "text/plain; charset=utf-8",
           "Content-Disposition": 'attachment; filename="encomendas-app-natal.txt"',
+          "Content-Length": String(body.length),
+        });
+        res.end(method === "HEAD" ? undefined : body);
+        return;
+      }
+
+      if (segment === "exportar-csv" && (method === "GET" || method === "HEAD")) {
+        purgeAllExpired();
+        const csvText = buildOrdersCsvReport([...storedOrders.values()].reverse());
+        const body = Buffer.from(csvText, "utf8");
+        res.writeHead(200, {
+          ...respHeaders,
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="encomendas-app-natal.csv"',
+          "Content-Length": String(body.length),
+        });
+        res.end(method === "HEAD" ? undefined : body);
+        return;
+      }
+
+      if (segment === "exportar-backup" && (method === "GET" || method === "HEAD")) {
+        const snapshot = {
+          version: 1,
+          exportedUtc: new Date().toISOString(),
+          catalog: catalogItems,
+          settings: appSettings,
+          coupons: couponsList,
+        };
+        const body = Buffer.from(JSON.stringify(snapshot, null, 2) + "\n", "utf8");
+        res.writeHead(200, {
+          ...respHeaders,
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="app-natal-backup.json"',
           "Content-Length": String(body.length),
         });
         res.end(method === "HEAD" ? undefined : body);
@@ -3676,11 +4387,25 @@ export function createAppServer(options = {}) {
           sendHtml(
             res,
             200,
-            renderAdminConfigPage(adminToken, adminSession, counts, appSettings, Boolean(mpAccessToken), publicOrigin, flash, {
-              tokenWarning: mpTokenWarning,
-              lastError: lastMpError,
-              lastOkText: lastMpOkText,
-            }),
+            renderAdminConfigPage(
+              adminToken,
+              adminSession,
+              counts,
+              appSettings,
+              Boolean(mpAccessToken),
+              publicOrigin,
+              flash,
+              {
+                tokenWarning: mpTokenWarning,
+                lastError: lastMpError,
+                lastOkText: lastMpOkText,
+              },
+              {
+                vapidPublicKey: vapidKeys.publicKey,
+                pushCount: pushSubs.length,
+                dbStatus: cloudStore.status,
+              }
+            ),
             method,
             respHeaders
           );
@@ -3709,9 +4434,36 @@ export function createAppServer(options = {}) {
 
       const action = segment;
       if (!pageSegments.has(action) && method === "POST") {
+        // Endpoint JSON para inscrição Web Push: POST /admin/<token>/push-inscrever
+        if (action === "push-inscrever") {
+          let bodyJson = null;
+          try {
+            bodyJson = await readJsonBody(req, 8192);
+          } catch {
+            sendJson(res, 400, { ok: false, error: "Payload inválido." }, respHeaders);
+            return;
+          }
+          if (!safeEqual(adminSession.csrf, String(bodyJson?.csrf || ""))) {
+            sendJson(res, 403, { ok: false, error: "Token CSRF inválido." }, respHeaders);
+            return;
+          }
+          const sub = sanitizePushSubscription(bodyJson?.subscription, allowLocalPush);
+          if (!sub) {
+            sendJson(res, 400, { ok: false, error: "Inscrição Push inválida ou provedor não suportado." }, respHeaders);
+            return;
+          }
+          pushSubs = pushSubs.filter((s) => s.endpoint !== sub.endpoint);
+          pushSubs.push(sub);
+          if (pushSubs.length > 20) pushSubs = pushSubs.slice(-20);
+          persistPushSubs();
+          sendJson(res, 200, { ok: true, count: pushSubs.length }, respHeaders);
+          return;
+        }
+
         let params;
         try {
-          const limit = action === "chat-enviar" ? MAX_CHAT_BODY_BYTES : MAX_BODY_BYTES;
+          const largeActions = new Set(["chat-enviar", "adicionar-produto", "editar-produto", "importar-backup"]);
+          const limit = largeActions.has(action) ? MAX_CHAT_BODY_BYTES : MAX_BODY_BYTES;
           params = await readFormBody(req, limit);
         } catch {
           res.writeHead(413, respHeaders);
@@ -3720,6 +4472,23 @@ export function createAppServer(options = {}) {
         }
         if (!safeEqual(adminSession.csrf, params.get("csrf") || "")) {
           sendHtml(res, 403, renderAdminLoginPage("Token CSRF inválido."), "GET", respHeaders);
+          return;
+        }
+
+        if (action === "toggle-loja") {
+          appSettings = {
+            ...appSettings,
+            storeOpen: appSettings.storeOpen === false,
+          };
+          persistSettings();
+          adminSession.flash = {
+            type: "ok",
+            message: appSettings.storeOpen ? "Loja ABERTA para novas encomendas!" : "Loja FECHADA temporariamente.",
+          };
+          const rawRet = (params.get("return_to") || "").trim();
+          const safeRet = rawRet.startsWith(`/admin/${adminToken}`) ? rawRet : `/admin/${adminToken}`;
+          res.writeHead(303, { ...respHeaders, Location: safeRet });
+          res.end();
           return;
         }
 
@@ -3755,6 +4524,7 @@ export function createAppServer(options = {}) {
           const order = storedOrders.get(code);
           if (order && ORDER_STATUSES.includes(nextStatus)) {
             order.status = nextStatus;
+            persistOrders();
             adminSession.flash = { type: "ok", message: `Encomenda ${code} atualizada para "${nextStatus}".` };
           }
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/encomendas` });
@@ -3782,6 +4552,7 @@ export function createAppServer(options = {}) {
           const order = storedOrders.get(code);
           if (order) {
             order.paymentStatus = nextPay;
+            persistOrders();
             const room = order.chatToken ? getValidChatRoom(order.chatToken) : null;
             if (room && nextPay === "Pago") {
               appendChatMessage(room, "system", "Sistema", `Pagamento da encomenda ${code} confirmado!`);
@@ -3796,7 +4567,8 @@ export function createAppServer(options = {}) {
         if (action === "apagar-pedido") {
           const code = (params.get("order_code") || "").trim();
           deleteOrder(code);
-          adminSession.flash = { type: "ok", message: `Encomenda ${code} apagada da RAM.` };
+          persistOrders();
+          adminSession.flash = { type: "ok", message: `Encomenda ${code} apagada.` };
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/encomendas` });
           res.end();
           return;
@@ -3952,7 +4724,8 @@ export function createAppServer(options = {}) {
           for (const code of [...storedOrders.keys()]) {
             deleteOrder(code);
           }
-          adminSession.flash = { type: "ok", message: "Todas as encomendas foram apagadas da RAM." };
+          persistOrders();
+          adminSession.flash = { type: "ok", message: "Todas as encomendas foram apagadas." };
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/encomendas` });
           res.end();
           return;
@@ -3963,6 +4736,8 @@ export function createAppServer(options = {}) {
           const priceValue = parseMoneyInput(params.get("price"));
           const description = (params.get("description") || "").trim().slice(0, 180);
           const variants = parseVariantsInput(params.get("variants"));
+          const rawPhoto = (params.get("image_data") || "").trim();
+          const validPhoto = rawPhoto && decodeValidatedImageDataUrl(rawPhoto) ? rawPhoto : "";
 
           if (name.length < 2 || Number.isNaN(priceValue)) {
             adminSession.flash = { type: "error", message: "Informe um nome válido e um preço numérico (ex.: 49,90)." };
@@ -3976,6 +4751,8 @@ export function createAppServer(options = {}) {
               priceValue,
               price: formatBrl(priceValue),
               variants,
+              paused: false,
+              imageData: validPhoto,
             };
             catalogItems = [...catalogItems, newItem];
             persistCatalog();
@@ -3992,6 +4769,8 @@ export function createAppServer(options = {}) {
           const priceValue = parseMoneyInput(params.get("price"));
           const description = (params.get("description") || "").trim().slice(0, 180);
           const variants = parseVariantsInput(params.get("variants"));
+          const rawPhoto = (params.get("image_data") || "").trim();
+          const removePhoto = params.get("remove_photo") === "1";
 
           const idx = catalogItems.findIndex((item) => item.id === productId);
           if (idx === -1) {
@@ -3999,6 +4778,9 @@ export function createAppServer(options = {}) {
           } else if (name.length < 2 || Number.isNaN(priceValue)) {
             adminSession.flash = { type: "error", message: "Nome ou preço inválido ao editar produto." };
           } else {
+            let nextPhoto = catalogItems[idx].imageData || "";
+            if (removePhoto) nextPhoto = "";
+            if (rawPhoto && decodeValidatedImageDataUrl(rawPhoto)) nextPhoto = rawPhoto;
             catalogItems[idx] = {
               ...catalogItems[idx],
               name,
@@ -4006,9 +4788,29 @@ export function createAppServer(options = {}) {
               priceValue,
               price: formatBrl(priceValue),
               variants,
+              imageData: nextPhoto,
             };
             persistCatalog();
             adminSession.flash = { type: "ok", message: `Produto "${name}" atualizado.` };
+          }
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/produtos` });
+          res.end();
+          return;
+        }
+
+        if (action === "pausar-produto") {
+          const productId = (params.get("product_id") || "").trim();
+          const idx = catalogItems.findIndex((item) => item.id === productId);
+          if (idx !== -1) {
+            const nextPaused = !Boolean(catalogItems[idx].paused);
+            catalogItems[idx] = { ...catalogItems[idx], paused: nextPaused };
+            persistCatalog();
+            adminSession.flash = {
+              type: "ok",
+              message: nextPaused
+                ? `Produto "${catalogItems[idx].name}" pausado (marcado como Esgotado).`
+                : `Produto "${catalogItems[idx].name}" reativado no catálogo.`,
+            };
           }
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/produtos` });
           res.end();
@@ -4109,8 +4911,14 @@ export function createAppServer(options = {}) {
         }
 
         if (action === "salvar-config") {
+          const storeOpen = params.get("store_open") === "1";
+          const closedMessage =
+            (params.get("closed_message") || "").trim().slice(0, 200) ||
+            "Estamos temporariamente fechados no momento. Voltamos em breve!";
           const feeLabel = (params.get("delivery_fee_label") || "").trim().slice(0, 40) || "Taxa de entrega";
           const deliveryFee = parseMoneyInput(params.get("delivery_fee"));
+          const minOrderValue = parseMoneyInput(params.get("min_order_value") ?? "0");
+          const freeShippingMin = parseMoneyInput(params.get("free_shipping_min") ?? "0");
           const whatsappNumber = sanitizePhoneDigits(params.get("whatsapp_number") || "");
           const pixKey = (params.get("pix_key") || "").trim().slice(0, 77);
           const pixMerchantName = sanitizePixAscii(params.get("pix_merchant_name") || "APP NATAL", 25, "APP NATAL");
@@ -4120,15 +4928,27 @@ export function createAppServer(options = {}) {
           const acceptCashOnDelivery = params.get("accept_cash") === "1";
           const defaultInviteTemplate = (params.get("default_invite_template") || "").trim().slice(0, 500);
 
-          if (Number.isNaN(deliveryFee) || defaultInviteTemplate.length < 5) {
-            adminSession.flash = { type: "error", message: "Informe um valor de taxa válido (0 ou maior) e um texto de convite." };
+          if (
+            Number.isNaN(deliveryFee) ||
+            Number.isNaN(minOrderValue) ||
+            Number.isNaN(freeShippingMin) ||
+            defaultInviteTemplate.length < 5
+          ) {
+            adminSession.flash = {
+              type: "error",
+              message: "Informe valores numéricos válidos (0 ou maior) para taxa, pedido mínimo e frete grátis.",
+            };
           } else if (!acceptPix && !acceptCardOnDelivery && !acceptCashOnDelivery) {
             adminSession.flash = { type: "error", message: "Mantenha pelo menos uma forma de pagamento ativada." };
           } else {
             appSettings = {
               ...appSettings,
+              storeOpen,
+              closedMessage,
               deliveryFee,
               deliveryFeeLabel: feeLabel,
+              minOrderValue,
+              freeShippingMin,
               whatsappNumber,
               pixKey,
               pixMerchantName,
@@ -4139,7 +4959,60 @@ export function createAppServer(options = {}) {
               defaultInviteTemplate,
             };
             persistSettings();
-            adminSession.flash = { type: "ok", message: "Configurações de pagamento (Pix/Entrega), WhatsApp e convite salvas." };
+            adminSession.flash = { type: "ok", message: "Configurações da loja, entrega, pagamento e convite salvas!" };
+          }
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/config` });
+          res.end();
+          return;
+        }
+
+        if (action === "importar-backup") {
+          const rawJson = (params.get("backup_json") || "").trim();
+          try {
+            const parsed = JSON.parse(rawJson);
+            if (!parsed || typeof parsed !== "object") throw new Error("INVALID");
+            if (Array.isArray(parsed.catalog) && parsed.catalog.length > 0 && parsed.catalog.length <= 100) {
+              const sanitized = parsed.catalog
+                .map((entry) => {
+                  const name = String(entry?.name || "").trim().slice(0, 80);
+                  const priceValue =
+                    typeof entry?.priceValue === "number" && Number.isFinite(entry.priceValue)
+                      ? Math.round(Math.max(0, entry.priceValue) * 100) / 100
+                      : parseMoneyInput(entry?.price);
+                  if (name.length < 2 || Number.isNaN(priceValue)) return null;
+                  const idRaw = String(entry?.id || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32);
+                  const variants = Array.isArray(entry?.variants) ? parseVariantsInput(entry.variants.join(",")) : [];
+                  const photo = entry?.imageData && decodeValidatedImageDataUrl(entry.imageData) ? entry.imageData : "";
+                  return {
+                    id: idRaw || `item-${crypto.randomBytes(4).toString("hex")}`,
+                    name,
+                    description: String(entry?.description || "").trim().slice(0, 180),
+                    priceValue,
+                    price: formatBrl(priceValue),
+                    variants,
+                    paused: Boolean(entry?.paused),
+                    imageData: photo,
+                  };
+                })
+                .filter(Boolean);
+              if (sanitized.length > 0) {
+                catalogItems = sanitized;
+                persistCatalog();
+              }
+            }
+            if (parsed.settings && typeof parsed.settings === "object" && !Array.isArray(parsed.settings)) {
+              appSettings = { ...appSettings, ...parsed.settings };
+              persistSettings();
+            }
+            if (Array.isArray(parsed.coupons)) {
+              couponsList = parsed.coupons
+                .filter((c) => c && typeof c.code === "string" && c.code.length >= 2)
+                .slice(0, 100);
+              persistCoupons();
+            }
+            adminSession.flash = { type: "ok", message: "Backup completo restaurado com sucesso!" };
+          } catch {
+            adminSession.flash = { type: "error", message: "JSON de backup inválido." };
           }
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/config` });
           res.end();
@@ -4153,6 +5026,33 @@ export function createAppServer(options = {}) {
             type: result.ok ? "ok" : "error",
             message: result.message,
           };
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/config` });
+          res.end();
+          return;
+        }
+
+        if (action === "testar-banco") {
+          const result = await cloudStore.testConnection();
+          adminSession.flash = {
+            type: result.ok ? "ok" : "error",
+            message: result.message,
+          };
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/config` });
+          res.end();
+          return;
+        }
+
+        if (action === "push-testar") {
+          const resPush = await notifyAdminPush(
+            "App Natal · Teste OK!",
+            "As notificações Push na tela bloqueada estão funcionando perfeitamente!",
+            "app-natal-test",
+            "/admin"
+          );
+          adminSession.flash =
+            resPush.sent > 0
+              ? { type: "ok", message: `Notificação de teste enviada para ${resPush.sent} aparelho(s)!` }
+              : { type: "error", message: "Nenhum aparelho recebeu o teste. Ative as notificações neste aparelho novamente." };
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/config` });
           res.end();
           return;
