@@ -17,6 +17,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createCloudStore } from "./store.mjs";
 import { createMessengerModule } from "./messenger.mjs";
+import { createRateLimiter, getClientIp } from "./rate-limit.mjs";
+import {
+  parseDeliveryZones,
+  parseProductAddons,
+  formatProductAddonsText,
+  getEnabledFulfillmentModes,
+  computeDeliveryDetails,
+  isStoreCurrentlyOpen,
+} from "./delivery.mjs";
+import { renderPrintableTicketHtml } from "./receipt-print.mjs";
 import {
   generateVapidKeys,
   isValidVapidKeys,
@@ -109,6 +119,12 @@ function loadSettings(settingsPath = SETTINGS_PATH) {
     adminProfilePhoto: "",
     storeOpen: true,
     closedMessage: "Estamos temporariamente fechados no momento. Voltamos em breve!",
+    scheduleEnabled: false,
+    openTime: "08:00",
+    closeTime: "22:00",
+    openDays: [0, 1, 2, 3, 4, 5, 6],
+    prepTimeText: "30–45 min",
+    allowScheduling: true,
     allowDelivery: true,
     allowPickup: true,
     pickupAddress: "Retirada no local — combine o endereço e horário pelo chat do pedido.",
@@ -642,14 +658,19 @@ function formatOrderItemsInline(order) {
 function buildOrderWhatsAppMessage(order) {
   const itemLines =
     Array.isArray(order.items) && order.items.length > 0
-      ? order.items.map(
-          (it) => `• ${it.name}${it.variant ? ` (${it.variant})` : ""} × ${it.quantity} — ${it.lineTotalFormatted}`
-        )
+      ? order.items.map((it) => {
+          const addonsTxt =
+            Array.isArray(it.addons) && it.addons.length > 0
+              ? ` [+ ${it.addons.map((a) => a.name).join(", ")}]`
+              : "";
+          return `• ${it.name}${it.variant ? ` (${it.variant})` : ""}${addonsTxt} × ${it.quantity} — ${it.lineTotalFormatted}`;
+        })
       : [`• ${order.itemName}${order.variant ? ` (${order.variant})` : ""} × ${order.quantity}`];
 
   const lines = [
     `*Encomenda ${order.code}*`,
     order.linkLabel ? `Cliente: ${order.linkLabel}` : null,
+    order.scheduledFor ? `Agendado para: ${order.scheduledFor}` : null,
     "Itens:",
     ...itemLines,
     order.discount > 0
@@ -774,165 +795,6 @@ function buildOrdersCsvReport(ordersList) {
   return "\uFEFF" + rows.join("\r\n") + "\r\n";
 }
 
-function normalizeTextKey(raw) {
-  return String(raw || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function parseDeliveryZones(rawText) {
-  const lines = String(rawText || "")
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .slice(0, 60);
-  const zones = [];
-  for (const line of lines) {
-    const sepMatch = /^(.+?)\s*(?:=|:|-)\s*(?:R\$\s*)?([0-9]+(?:[.,][0-9]{1,2})?)\s*$/i.exec(line);
-    if (!sepMatch) continue;
-    const rawNames = sepMatch[1].trim();
-    const fee = Math.round(Number.parseFloat(sepMatch[2].replace(",", ".")) * 100) / 100;
-    if (!rawNames || !Number.isFinite(fee) || fee < 0) continue;
-    const parts = rawNames
-      .split(",")
-      .map((p) => p.trim())
-      .filter(Boolean);
-    const label = parts[0].slice(0, 48);
-    const keywords = parts
-      .map((p) => normalizeTextKey(p))
-      .filter((k) => k.length >= 2);
-    if (label && keywords.length > 0) {
-      zones.push({ label, keywords, fee });
-    }
-  }
-  return zones;
-}
-
-function getEnabledFulfillmentModes(settingsObj) {
-  const allowDelivery = settingsObj?.allowDelivery !== false;
-  const allowPickup = settingsObj?.allowPickup !== false;
-  const out = [];
-  if (allowDelivery) out.push("delivery");
-  if (allowPickup) out.push("pickup");
-  return out.length > 0 ? out : ["delivery"];
-}
-
-function computeDeliveryDetails({
-  subtotal = 0,
-  fulfillmentType = "delivery",
-  deliveryZone = "",
-  deliveryAddress = "",
-  deliveryKm = 0,
-  settingsObj = {},
-}) {
-  const enabledModes = getEnabledFulfillmentModes(settingsObj);
-  const modeType = enabledModes.includes(fulfillmentType) ? fulfillmentType : enabledModes[0];
-  if (modeType === "pickup") {
-    return {
-      fulfillmentType: "pickup",
-      fee: 0,
-      baseFeeBeforeFree: 0,
-      freeShippingApplied: false,
-      matchedZone: "",
-      km: 0,
-      summaryLabel: "Retirada no local (sem taxa)",
-      error: "",
-    };
-  }
-
-  const calcMode = ["fixed", "zones", "distance"].includes(settingsObj?.deliveryCalcMode)
-    ? settingsObj.deliveryCalcMode
-    : "fixed";
-  const fallbackFee = Math.max(0, Number(settingsObj?.deliveryFee || 0));
-  const freeMin = Math.max(0, Number(settingsObj?.freeShippingMin || 0));
-
-  let computedBase = fallbackFee;
-  let matchedZone = "";
-  let kmNum = 0;
-
-  if (calcMode === "zones") {
-    const zones = parseDeliveryZones(settingsObj?.deliveryZonesText || "");
-    const selKey = normalizeTextKey(deliveryZone);
-    let found = selKey ? zones.find((z) => normalizeTextKey(z.label) === selKey) : null;
-    if (!found && deliveryAddress) {
-      const addrNorm = normalizeTextKey(deliveryAddress);
-      const addrDigits = addrNorm.replace(/[^0-9]/g, "");
-      found =
-        zones.find((z) =>
-          z.keywords.some((kw) => {
-            const kwDigits = kw.replace(/[^0-9]/g, "");
-            if (kwDigits.length >= 5 && kwDigits === kw.replace(/[-.\s]/g, "")) {
-              return addrDigits.includes(kwDigits);
-            }
-            return addrNorm.includes(kw);
-          })
-        ) || null;
-    }
-    if (found) {
-      matchedZone = found.label;
-      computedBase = found.fee;
-    } else {
-      computedBase = fallbackFee;
-    }
-  } else if (calcMode === "distance") {
-    const rawKm = String(deliveryKm ?? "").trim().replace(",", ".");
-    kmNum = rawKm === "" ? Number.NaN : Number.parseFloat(rawKm);
-    if (!Number.isFinite(kmNum) || kmNum < 0 || kmNum > 500) {
-      return {
-        fulfillmentType: "delivery",
-        fee: 0,
-        baseFeeBeforeFree: 0,
-        freeShippingApplied: false,
-        matchedZone: "",
-        km: 0,
-        summaryLabel: "Entrega",
-        error: "Informe a distância estimada em km (ex.: 3,5) para calcular automaticamente a taxa de entrega.",
-      };
-    }
-    kmNum = Math.round(kmNum * 10) / 10;
-    const maxKm = Math.max(0, Number(settingsObj?.deliveryMaxKm || 0));
-    if (maxKm > 0 && kmNum > maxKm) {
-      return {
-        fulfillmentType: "delivery",
-        fee: 0,
-        baseFeeBeforeFree: 0,
-        freeShippingApplied: false,
-        matchedZone: "",
-        km: kmNum,
-        summaryLabel: "Entrega",
-        error: `A distância de ${kmNum} km ultrapassa o limite máximo de entrega (${maxKm} km).${enabledModes.includes("pickup") ? " Você pode escolher Retirada no local sem taxa." : ""}`,
-      };
-    }
-    const baseFee = Math.max(0, Number(settingsObj?.deliveryBaseFee || 0));
-    const freeKm = Math.max(0, Number(settingsObj?.deliveryFreeKm || 0));
-    const perKm = Math.max(0, Number(settingsObj?.deliveryPerKm || 0));
-    const extraKm = Math.max(0, kmNum - freeKm);
-    computedBase = Math.round((baseFee + extraKm * perKm) * 100) / 100;
-  }
-
-  const freeShippingApplied = computedBase > 0 && freeMin > 0 && subtotal >= freeMin;
-  const fee = freeShippingApplied ? 0 : Math.round(Math.max(0, computedBase) * 100) / 100;
-
-  let summaryLabel = "Entrega";
-  if (matchedZone) summaryLabel = `Entrega · ${matchedZone}`;
-  else if (calcMode === "distance") summaryLabel = `Entrega · ${String(kmNum).replace(".", ",")} km`;
-  if (freeShippingApplied) summaryLabel += " (Frete grátis)";
-
-  return {
-    fulfillmentType: "delivery",
-    fee,
-    baseFeeBeforeFree: computedBase,
-    freeShippingApplied,
-    matchedZone,
-    km: kmNum,
-    summaryLabel,
-    error: "",
-  };
-}
-
 function computeDeliveryFee(subtotal, settingsObj) {
   return computeDeliveryDetails({ subtotal, fulfillmentType: "delivery", settingsObj }).fee;
 }
@@ -1012,11 +874,18 @@ function renderOrdersCardsHtml(adminToken, adminSession, filteredOrders, hasFilt
         : "Nenhuma encomenda recebida ainda. Assim que um cliente confirmar, ela aparece aqui."
     }</div>`;
   }
+  const clientOrderCounts = new Map();
+  for (const o of filteredOrders) {
+    const k = String(o.linkLabel || "").trim().toLowerCase();
+    if (k) clientOrderCounts.set(k, (clientOrderCounts.get(k) || 0) + 1);
+  }
   return filteredOrders
     .map((order) => {
       const orderMsg = buildOrderWhatsAppMessage(order);
       const orderWaUrl = buildWhatsAppUrl(orderMsg);
       const itemsSummary = formatOrderItemsInline(order);
+      const clientKey = String(order.linkLabel || "").trim().toLowerCase();
+      const clientVisits = clientKey ? clientOrderCounts.get(clientKey) || 0 : 0;
       const isPaid = order.paymentStatus === "Pago";
       const payBadge = isPaid
         ? `<span class="badge">Pago</span>`
@@ -1030,8 +899,9 @@ function renderOrdersCardsHtml(adminToken, adminSession, filteredOrders, hasFilt
               <code>${escapeHtml(order.code)}</code>
               <span class="badge ${statusBadgeClass(order.status)}">${escapeHtml(order.status)}</span>
               ${payBadge}
-              ${order.linkLabel ? `<span class="badge badge-neutral">${escapeHtml(order.linkLabel)}</span>` : ""}
+              ${order.linkLabel ? `<span class="badge badge-neutral">${escapeHtml(order.linkLabel)}${clientVisits > 1 ? ` · ⭐ ${clientVisits} pedidos` : ""}</span>` : ""}
               ${order.fulfillmentType === "pickup" ? `<span class="badge badge-blue">Retirada</span>` : ""}
+              ${order.scheduledFor ? `<span class="badge badge-amber">📅 ${escapeHtml(order.scheduledFor)}</span>` : ""}
               ${order.couponCode ? `<span class="badge badge-blue">Cupom ${escapeHtml(order.couponCode)}</span>` : ""}
             </div>
             <span class="muted-small">${escapeHtml(order.createdUtc)}</span>
@@ -1104,6 +974,7 @@ function renderOrdersCardsHtml(adminToken, adminSession, filteredOrders, hasFilt
                 <button class="button sm ${isPaid || order.mpPaymentId ? "" : "primary"}" type="submit">${nextPayLabel}</button>
               </form>
               ${order.chatToken ? `<a class="button sm" href="${escapeHtml(basePath)}/chat/${escapeHtml(order.chatToken)}">Abrir Chat</a>` : ""}
+              <a class="button sm" href="${escapeHtml(basePath)}/imprimir/${escapeHtml(order.code)}" target="_blank" rel="noreferrer noopener">🖨️ Comanda</a>
               <a class="button sm" href="${escapeHtml(orderWaUrl)}" target="_blank" rel="noreferrer noopener">WhatsApp</a>
               <form method="POST" action="${escapeHtml(basePath)}/apagar-pedido">
                 <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
@@ -2196,11 +2067,19 @@ function renderAdminProductsPage(
       : catalogList
           .map((item) => {
             const variantsText = Array.isArray(item.variants) ? item.variants.join(", ") : "";
+            const addonsText = formatProductAddonsText(item.addons || []);
+            const hasStock = typeof item.stock === "number" && item.stock >= 0;
+            const stockBadge = hasStock
+              ? item.stock === 0
+                ? `<span class="badge badge-amber">Estoque: 0</span>`
+                : `<span class="badge badge-neutral">Estoque: ${item.stock}</span>`
+              : "";
+            const catBadge = item.category ? `<span class="badge badge-blue">${escapeHtml(item.category)}</span>` : "";
             const variantsPills =
               Array.isArray(item.variants) && item.variants.length > 0
                 ? `<div class="variant-tags inline-tags">${item.variants.map((v) => `<span class="variant-tag">${escapeHtml(v)}</span>`).join("")}</div>`
                 : "";
-            const isPaused = Boolean(item.paused);
+            const isPaused = Boolean(item.paused || (hasStock && item.stock === 0));
             const thumbHtml = item.imageData
               ? `<img class="prod-thumb" src="/img/prod/${escapeHtml(item.id)}" alt="${escapeHtml(item.name)}" width="56" height="56">`
               : "";
@@ -2211,6 +2090,8 @@ function renderAdminProductsPage(
                   ${thumbHtml}
                   <div>
                     <strong>${escapeHtml(item.name)}</strong>
+                    ${catBadge}
+                    ${stockBadge}
                     ${isPaused ? `<span class="badge badge-amber">Esgotado / Pausado</span>` : `<span class="badge">Ativo</span>`}
                   </div>
                 </div>
@@ -2219,7 +2100,7 @@ function renderAdminProductsPage(
               <p class="muted-small">${escapeHtml(item.description || "Sem descrição")}</p>
               ${variantsPills}
               <details class="inline-editor">
-                <summary>Editar produto e foto</summary>
+                <summary>Editar produto, estoque, adicionais e foto</summary>
                 <form class="order-form compact-form" method="POST" action="${escapeHtml(basePath)}/editar-produto">
                   <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
                   <input type="hidden" name="product_id" value="${escapeHtml(item.id)}">
@@ -2234,6 +2115,16 @@ function renderAdminProductsPage(
                       <input name="price" type="text" maxlength="15" value="${escapeHtml(formatDecimalInput(parsePriceNumber(item)))}" required>
                     </div>
                   </div>
+                  <div class="inline-pair">
+                    <div class="form-row">
+                      <label>Categoria (ex.: Doces, Bebidas)</label>
+                      <input name="category" type="text" maxlength="32" value="${escapeHtml(item.category || "")}" placeholder="Ex.: Destaque">
+                    </div>
+                    <div class="form-row">
+                      <label>Estoque (vazio = ilimitado)</label>
+                      <input name="stock" type="number" min="0" max="9999" value="${hasStock ? escapeHtml(String(item.stock)) : ""}" placeholder="Ilimitado">
+                    </div>
+                  </div>
                   <div class="form-row">
                     <label>Descrição</label>
                     <input name="description" type="text" maxlength="180" value="${escapeHtml(item.description || "")}">
@@ -2241,6 +2132,10 @@ function renderAdminProductsPage(
                   <div class="form-row">
                     <label>Variações (separadas por vírgula)</label>
                     <input name="variants" type="text" maxlength="180" value="${escapeHtml(variantsText)}" placeholder="Ex.: P, M, G">
+                  </div>
+                  <div class="form-row">
+                    <label>Adicionais pagos (1 por linha: <code>Nome = valor</code>)</label>
+                    <textarea name="addons_text" rows="3" maxlength="800" placeholder="Embalagem presente = 5,00&#10;Extra recheio = 4,00">${escapeHtml(addonsText)}</textarea>
                   </div>
                   <div class="form-row">
                     <label>Foto do produto (opcional · metadados EXIF removidos automaticamente)</label>
@@ -2303,6 +2198,16 @@ function renderAdminProductsPage(
               <input id="prod_price" name="price" type="text" maxlength="15" placeholder="49,90" required>
             </div>
           </div>
+          <div class="inline-pair">
+            <div class="form-row">
+              <label for="prod_cat">Categoria (opcional)</label>
+              <input id="prod_cat" name="category" type="text" maxlength="32" placeholder="Ex.: Doces, Bebidas, Combos">
+            </div>
+            <div class="form-row">
+              <label for="prod_stock">Estoque (vazio = ilimitado)</label>
+              <input id="prod_stock" name="stock" type="number" min="0" max="9999" placeholder="Ilimitado">
+            </div>
+          </div>
           <div class="form-row">
             <label for="prod_desc">Descrição curta</label>
             <input id="prod_desc" name="description" type="text" maxlength="180" placeholder="Detalhes rápidos do produto...">
@@ -2310,6 +2215,10 @@ function renderAdminProductsPage(
           <div class="form-row">
             <label for="prod_variants">Variações (opcional, separadas por vírgula)</label>
             <input id="prod_variants" name="variants" type="text" maxlength="180" placeholder="Ex.: P, M, G">
+          </div>
+          <div class="form-row">
+            <label for="prod_addons">Adicionais pagos (opcional · 1 por linha: <code>Nome = valor</code>)</label>
+            <textarea id="prod_addons" name="addons_text" rows="3" maxlength="800" placeholder="Embalagem presente = 5,00&#10;Extra recheio = 4,00"></textarea>
           </div>
           <div class="form-row">
             <label for="prod_photo">Foto do produto (opcional · sem EXIF)</label>
@@ -2579,6 +2488,28 @@ function renderAdminConfigPage(
             <input type="checkbox" name="allow_pickup" value="1" ${settingsObj.allowPickup !== false ? "checked" : ""}>
             <span>Aceitar Retirada no local (taxa R$ 0,00)</span>
           </label>
+          <label class="check-pill">
+            <input type="checkbox" name="allow_scheduling" value="1" ${settingsObj.allowScheduling !== false ? "checked" : ""}>
+            <span>Permitir agendamento de horário</span>
+          </label>
+          <label class="check-pill">
+            <input type="checkbox" name="schedule_enabled" value="1" ${settingsObj.scheduleEnabled ? "checked" : ""}>
+            <span>Abrir/fechar automaticamente por horário</span>
+          </label>
+        </div>
+
+        <div class="inline-pair">
+          <div class="form-row">
+            <label for="cfg_prep_time">Tempo estimado de preparo/entrega</label>
+            <input id="cfg_prep_time" name="prep_time_text" type="text" maxlength="40" value="${escapeHtml(settingsObj.prepTimeText || "30–45 min")}" placeholder="Ex.: 30–45 min">
+          </div>
+          <div class="form-row">
+            <label>Horário automático (Brasília)</label>
+            <div class="inline-pair">
+              <input name="open_time" type="time" value="${escapeHtml(settingsObj.openTime || "08:00")}" aria-label="Abre às">
+              <input name="close_time" type="time" value="${escapeHtml(settingsObj.closeTime || "22:00")}" aria-label="Fecha às">
+            </div>
+          </div>
         </div>
 
         <div class="form-row">
@@ -2727,16 +2658,21 @@ function renderAdminConfigPage(
   );
 }
 
-function renderStoreClosedPage(settingsObj) {
+function renderStoreClosedPage(settingsObj, scheduleInfo = null) {
   const msg =
     (settingsObj && settingsObj.closedMessage) ||
     "Estamos temporariamente fechados no momento. Voltamos em breve!";
+  const schedNote =
+    scheduleInfo && scheduleInfo.hoursLabel
+      ? `<p class="muted-small">Horário de funcionamento: <strong>${escapeHtml(scheduleInfo.hoursLabel)}</strong> (Brasília).</p>`
+      : "";
   return renderLayout(
     "Loja Temporariamente Fechada",
     `<section class="panel panel-narrow status-card">
       <div class="status-icon expired" aria-hidden="true">!</div>
       <h1>Loja temporariamente fechada</h1>
       <p>${escapeHtml(msg)}</p>
+      ${schedNote}
       <p class="muted-small">Seu link não foi consumido. Assim que reabrirmos dentro do prazo do link, basta recarregar esta página.</p>
     </section>`,
     { centered: true }
@@ -2746,9 +2682,10 @@ function renderStoreClosedPage(settingsObj) {
 function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, errorMsg = "", previous = {}) {
   const remainingMs = Math.max(0, session.expiresAt - Date.now());
   const entryPath = `/pedido/${token}`;
-  const activeCatalog = catalog.filter((item) => !item.paused);
+  const activeCatalog = catalog.filter((item) => !item.paused && !(typeof item.stock === "number" && item.stock === 0));
   const addressVal = previous.deliveryAddress || "";
   const notesVal = previous.notes || "";
+  const scheduledVal = previous.scheduledFor || "";
   const couponVal = previous.couponCode || "";
   const enabledPayments = getEnabledPaymentMethods(settings);
   const selectedPayment =
@@ -2858,19 +2795,47 @@ function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, er
       </div>`
     : "";
 
-  const qtyOptions = Array.from({ length: 21 }, (_, n) => n);
+  const categories = [...new Set(activeCatalog.map((i) => String(i.category || "").trim()).filter(Boolean))];
+  const categoryBarHtml =
+    categories.length > 0 || activeCatalog.length > 3
+      ? `<div class="store-filter-bar">
+          ${
+            activeCatalog.length > 2
+              ? `<input class="store-search-input" type="search" placeholder="🔍 Buscar produto..." data-store-search>`
+              : ""
+          }
+          ${
+            categories.length > 0
+              ? `<div class="store-cat-chips" role="tablist">
+                  <button class="filter-pill active" type="button" data-store-cat="all">Todos</button>
+                  ${categories
+                    .map((cat) => `<button class="filter-pill" type="button" data-store-cat="${escapeHtml(cat)}">${escapeHtml(cat)}</button>`)
+                    .join("")}
+                </div>`
+              : ""
+          }
+        </div>`
+      : "";
 
+  const prevAddons = previous.addons || {};
   const optionsHtml =
     activeCatalog.length === 0
       ? `<div class="empty-state">Todos os produtos estão temporariamente esgotados.</div>`
       : activeCatalog
           .map((item) => {
             const unitPrice = parsePriceNumber(item);
-            const selectedQty = Number.parseInt(prevQtys[item.id] ?? (activeCatalog.length === 1 ? "1" : "0"), 10) || 0;
+            const maxStock = typeof item.stock === "number" && item.stock > 0 ? Math.min(20, item.stock) : 20;
+            const rawPrevQty = Number.parseInt(prevQtys[item.id] ?? (activeCatalog.length === 1 ? "1" : "0"), 10) || 0;
+            const selectedQty = Math.min(maxStock, Math.max(0, rawPrevQty));
             const selectedVar = prevVars[item.id] || (Array.isArray(item.variants) && item.variants[0] ? item.variants[0] : "");
             const imgHtml = item.imageData
               ? `<img class="product-card-img" src="/img/prod/${escapeHtml(item.id)}" alt="${escapeHtml(item.name)}" loading="lazy">`
               : "";
+            const stockTag =
+              typeof item.stock === "number" && item.stock > 0
+                ? `<span class="badge badge-neutral">Restam ${item.stock}</span>`
+                : "";
+            const catTag = item.category ? `<span class="badge badge-blue">${escapeHtml(item.category)}</span>` : "";
 
             const variantSelect =
               Array.isArray(item.variants) && item.variants.length > 0
@@ -2887,31 +2852,57 @@ function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, er
                   </div>`
                 : "";
 
+            const itemAddons = Array.isArray(item.addons) ? item.addons : [];
+            const chosenAddons = Array.isArray(prevAddons[item.id]) ? prevAddons[item.id] : [];
+            const addonsHtml =
+              itemAddons.length > 0
+                ? `<div class="addons-box">
+                    <span class="addons-title">Adicionais (opcional)</span>
+                    ${itemAddons
+                      .map((ad, idx) => {
+                        const checked = chosenAddons.includes(ad.name) ? "checked" : "";
+                        return `<label class="addon-check">
+                          <input type="checkbox" name="addon_${escapeHtml(item.id)}_${idx}" value="1" data-cart-addon data-addon-price="${escapeHtml(Number(ad.price || 0).toFixed(2))}" ${checked}>
+                          <span>${escapeHtml(ad.name)} <strong>+${escapeHtml(formatBrl(ad.price))}</strong></span>
+                        </label>`;
+                      })
+                      .join("")}
+                  </div>`
+                : "";
+
             return `
-            <div class="product-card product-card-multi" data-cart-item data-item-price="${escapeHtml(unitPrice.toFixed(2))}" data-item-name="${escapeHtml(item.name)}">
+            <div class="product-card product-card-multi" data-cart-item data-item-price="${escapeHtml(unitPrice.toFixed(2))}" data-item-name="${escapeHtml(item.name)}" data-item-category="${escapeHtml(item.category || "")}" data-item-max="${maxStock}">
               ${imgHtml}
               <div class="product-card-top">
                 <span class="product-name">${escapeHtml(item.name)}</span>
                 <span class="price">${escapeHtml(item.price)}</span>
               </div>
+              ${catTag || stockTag ? `<div class="card-actions-inline">${catTag}${stockTag}</div>` : ""}
               <p class="product-desc product-desc-flush">${escapeHtml(item.description || "")}</p>
+              ${addonsHtml}
               <div class="product-card-controls">
                 <div class="mini-field">
-                  <label for="qty_${escapeHtml(item.id)}">Qtd.</label>
-                  <select class="qty-select" id="qty_${escapeHtml(item.id)}" name="qty_${escapeHtml(item.id)}" data-cart-qty>
-                    ${qtyOptions
-                      .map(
-                        (n) =>
-                          `<option value="${n}" ${n === selectedQty ? "selected" : ""}>${n === 0 ? "0" : `${n}×`}</option>`
-                      )
-                      .join("")}
-                  </select>
+                  <label>Quantidade</label>
+                  <div class="qty-stepper">
+                    <button class="qty-step-btn" type="button" data-qty-dec aria-label="Diminuir">−</button>
+                    <span class="qty-step-val" data-qty-display>${selectedQty}</span>
+                    <button class="qty-step-btn primary" type="button" data-qty-inc aria-label="Aumentar">+</button>
+                    <input type="hidden" id="qty_${escapeHtml(item.id)}" name="qty_${escapeHtml(item.id)}" value="${selectedQty}" data-cart-qty>
+                  </div>
                 </div>
                 ${variantSelect}
               </div>
             </div>`;
           })
           .join("");
+
+  const scheduleFieldHtml =
+    settings.allowScheduling !== false
+      ? `<div class="form-row">
+          <label for="scheduled_for">Horário desejado (opcional — deixe vazio para o quanto antes)</label>
+          <input id="scheduled_for" name="scheduled_for" type="text" maxlength="60" value="${escapeHtml(scheduledVal)}" placeholder="Ex.: Hoje às 19:30 ou Amanhã às 14h">
+        </div>`
+      : "";
 
   const couponFieldHtml = hasActiveCoupons
     ? `<div class="form-row">
@@ -2951,6 +2942,7 @@ function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, er
     `<section class="panel">
       <div class="panel-head">
         <span class="badge"><span class="status-dot" aria-hidden="true"></span>Tempo restante: ${formatRemaining(remainingMs)}</span>
+        ${settings.prepTimeText ? `<span class="badge badge-blue">⏱️ ${escapeHtml(settings.prepTimeText)}</span>` : ""}
         <span class="badge badge-neutral">Uso único</span>
       </div>
 
@@ -2970,6 +2962,7 @@ function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, er
 
         <fieldset class="field-group">
           <legend>Escolha seus produtos (pode combinar vários itens)</legend>
+          ${categoryBarHtml}
           <div class="product-grid">
             ${optionsHtml}
           </div>
@@ -3007,6 +3000,7 @@ function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, er
         </fieldset>
 
         ${cashChangeFieldHtml}
+        ${scheduleFieldHtml}
 
         <div class="form-row">
           <label for="notes">Observações (opcional)</label>
@@ -3044,13 +3038,17 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
     : "Enviar pedido no WhatsApp (escolher contato)";
 
   const itemRowsHtml = (order.items || [])
-    .map(
-      (it) => `
+    .map((it) => {
+      const adTxt =
+        Array.isArray(it.addons) && it.addons.length > 0
+          ? ` (+ ${it.addons.map((a) => a.name).join(", ")})`
+          : "";
+      return `
       <div>
-        <dt>${escapeHtml(it.name)}${it.variant ? ` (${escapeHtml(it.variant)})` : ""}</dt>
+        <dt>${escapeHtml(it.name)}${it.variant ? ` (${escapeHtml(it.variant)})` : ""}${escapeHtml(adTxt)}</dt>
         <dd>${escapeHtml(it.quantity)} × ${escapeHtml(it.unitPriceFormatted)} = ${escapeHtml(it.lineTotalFormatted)}</dd>
-      </div>`
-    )
+      </div>`;
+    })
     .join("");
 
   let pixBlockHtml = "";
@@ -3159,6 +3157,11 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
             <dt>${order.fulfillmentType === "pickup" ? "Local de retirada" : "Entrega"}</dt>
             <dd>${escapeHtml(order.deliveryAddress)}</dd>
           </div>
+          ${
+            order.scheduledFor
+              ? `<div><dt>Agendamento</dt><dd><strong>${escapeHtml(order.scheduledFor)}</strong></dd></div>`
+              : ""
+          }
           ${
             order.notes
               ? `<div><dt>Obs.</dt><dd>${escapeHtml(order.notes)}</dd></div>`
@@ -4475,6 +4478,7 @@ export function createAppServer(options = {}) {
       total,
       totalFormatted: formatBrl(total),
       deliveryAddress,
+      scheduledFor: String(deliveryInfo.scheduledFor || "").trim().slice(0, 60),
       notes,
       createdUtc,
       expiresAt,
@@ -4503,6 +4507,30 @@ export function createAppServer(options = {}) {
   }
 
   // Sessão do painel admin SEM tempo limite (permanece ativa até clicar em Sair ou encerrar o servidor)
+  const ADMIN_COOKIE_NAME = "natal_admin_sid";
+  const adminLoginLimiter = createRateLimiter({ maxAttempts: 10, windowMs: 15 * 60 * 1000, blockMs: 10 * 60 * 1000 });
+
+  function parseAdminCookie(req) {
+    const hdr = String(req.headers.cookie || "");
+    for (const part of hdr.split(";")) {
+      const idx = part.indexOf("=");
+      if (idx > 0 && part.slice(0, idx).trim() === ADMIN_COOKIE_NAME) {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      }
+    }
+    return "";
+  }
+
+  function buildAdminCookie(token, req) {
+    const isHttps = req.headers["x-forwarded-proto"] === "https" || Boolean(req.socket && req.socket.encrypted);
+    return `${ADMIN_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=${90 * 24 * 3600}${isHttps ? "; Secure" : ""}`;
+  }
+
+  function buildClearAdminCookie(req) {
+    const isHttps = req.headers["x-forwarded-proto"] === "https" || Boolean(req.socket && req.socket.encrypted);
+    return `${ADMIN_COOKIE_NAME}=; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=0${isHttps ? "; Secure" : ""}`;
+  }
+
   function createAdminSession() {
     const token = crypto.randomBytes(24).toString("base64url");
     const csrf = crypto.randomBytes(16).toString("base64url");
@@ -5162,8 +5190,9 @@ export function createAppServer(options = {}) {
       }
 
       if (method === "GET" || method === "HEAD") {
-        if (appSettings.storeOpen === false) {
-          sendHtml(res, 503, renderStoreClosedPage(appSettings), method, respHeaders);
+        const openState = isStoreCurrentlyOpen(appSettings);
+        if (!openState.open) {
+          sendHtml(res, 503, renderStoreClosedPage(appSettings, openState), method, respHeaders);
           return;
         }
         if (method === "GET") {
@@ -5180,8 +5209,9 @@ export function createAppServer(options = {}) {
       }
 
       if (method === "POST") {
-        if (appSettings.storeOpen === false) {
-          sendHtml(res, 503, renderStoreClosedPage(appSettings), "GET", respHeaders);
+        const openState = isStoreCurrentlyOpen(appSettings);
+        if (!openState.open) {
+          sendHtml(res, 503, renderStoreClosedPage(appSettings, openState), "GET", respHeaders);
           return;
         }
         let params;
@@ -5236,6 +5266,7 @@ export function createAppServer(options = {}) {
         const deliveryZone = (params.get("delivery_zone") || "").trim().slice(0, 60);
         const deliveryKmRaw = (params.get("delivery_km") || "").trim().slice(0, 12);
         const deliveryAddress = (params.get("delivery_address") || "").trim();
+        const scheduledFor = appSettings.allowScheduling !== false ? (params.get("scheduled_for") || "").trim().slice(0, 60) : "";
         const notes = (params.get("notes") || "").trim().slice(0, 200);
         const couponInput = normalizeCouponCode(params.get("coupon_code") || "");
         const enabledPayments = getEnabledPaymentMethods(appSettings);
@@ -5245,19 +5276,35 @@ export function createAppServer(options = {}) {
 
         const quantities = {};
         const variants = {};
+        const selectedAddonsMap = {};
         const selectedOrderItems = [];
+        let stockErrorMsg = "";
 
-        // Suporte a múltiplos itens (qty_<id> + var_<id>), ignorando produtos pausados
+        // Suporte a múltiplos itens (qty_<id> + var_<id> + addon_<id>_<idx>), verificando estoque
         for (const item of catalogItems) {
           if (item.paused) continue;
+          const hasStock = typeof item.stock === "number" && item.stock >= 0;
+          if (hasStock && item.stock === 0) continue;
           const qtyRaw = params.get(`qty_${item.id}`);
           if (qtyRaw !== null) {
             const qty = Number.parseInt(qtyRaw, 10);
             quantities[item.id] = qtyRaw;
             const vRaw = (params.get(`var_${item.id}`) || "").trim().slice(0, 40);
             variants[item.id] = vRaw;
+            const itemAddons = Array.isArray(item.addons) ? item.addons : [];
+            const chosenAddons = [];
+            itemAddons.forEach((ad, idx) => {
+              if (params.get(`addon_${item.id}_${idx}`) === "1") {
+                chosenAddons.push({ name: ad.name, price: Number(ad.price || 0) });
+              }
+            });
+            selectedAddonsMap[item.id] = chosenAddons.map((a) => a.name);
             if (Number.isInteger(qty) && qty >= 1 && qty <= 20) {
-              const unitPrice = parsePriceNumber(item);
+              if (hasStock && qty > item.stock) {
+                stockErrorMsg = `Estoque insuficiente para "${item.name}" (disponível: ${item.stock} un.).`;
+              }
+              const addonsUnit = chosenAddons.reduce((acc, a) => acc + Number(a.price || 0), 0);
+              const unitPrice = Math.round((parsePriceNumber(item) + addonsUnit) * 100) / 100;
               const chosenVar =
                 vRaw && Array.isArray(item.variants) && item.variants.includes(vRaw)
                   ? vRaw
@@ -5269,9 +5316,10 @@ export function createAppServer(options = {}) {
                 id: item.id,
                 name: item.name,
                 variant: chosenVar,
+                addons: chosenAddons,
                 quantity: qty,
                 unitPrice,
-                unitPriceFormatted: item.price,
+                unitPriceFormatted: formatBrl(unitPrice),
                 lineTotal,
                 lineTotalFormatted: formatBrl(lineTotal),
               });
@@ -5310,15 +5358,28 @@ export function createAppServer(options = {}) {
         const previous = {
           quantities,
           variants,
+          addons: selectedAddonsMap,
           fulfillmentType,
           deliveryZone,
           deliveryKm: deliveryKmRaw,
           deliveryAddress,
+          scheduledFor,
           notes,
           couponCode: couponInput,
           paymentMethod,
           cashChangeFor,
         };
+
+        if (stockErrorMsg) {
+          sendHtml(
+            res,
+            400,
+            renderOrderPage(token, freshSession, catalogItems, appSettings, hasAnyAvailableCoupon(), stockErrorMsg, previous),
+            "GET",
+            respHeaders
+          );
+          return;
+        }
 
         if (selectedOrderItems.length === 0) {
           sendHtml(
@@ -5439,6 +5500,18 @@ export function createAppServer(options = {}) {
         const publicOrigin = getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride);
         deleteLink(token);
 
+        // Desconta estoque automaticamente dos produtos com estoque controlado
+        let stockMutated = false;
+        for (const ordered of selectedOrderItems) {
+          const catItem = catalogItems.find((i) => i.id === ordered.id);
+          if (catItem && typeof catItem.stock === "number" && catItem.stock >= 0) {
+            catItem.stock = Math.max(0, catItem.stock - ordered.quantity);
+            if (catItem.stock === 0) catItem.paused = true;
+            stockMutated = true;
+          }
+        }
+        if (stockMutated) persistCatalog();
+
         const order = await saveOrderInRam(
           selectedOrderItems,
           matchedCoupon,
@@ -5452,6 +5525,7 @@ export function createAppServer(options = {}) {
             fulfillmentType,
             deliveryZone,
             deliveryKm: deliveryKmRaw,
+            scheduledFor,
           }
         );
         sendHtml(res, 200, renderOrderConfirmedPage(order, appSettings), "GET", respHeaders);
@@ -5488,12 +5562,16 @@ export function createAppServer(options = {}) {
 
       savePersonalAdminKey(newKey);
       const adminToken = createAdminSession();
-      res.writeHead(303, { ...PRIVACY_HEADERS, Location: `/admin/${adminToken}` });
+      res.writeHead(303, {
+        ...PRIVACY_HEADERS,
+        "Set-Cookie": buildAdminCookie(adminToken, req),
+        Location: `/admin/${adminToken}`,
+      });
       res.end();
       return;
     }
 
-    // Entrada do Admin: /admin (configuração inicial ou login com chave pessoal)
+    // Entrada do Admin: /admin (configuração inicial ou login com chave pessoal + cookie HttpOnly + rate limit)
     if (pathname === "/admin") {
       if (!hasConfiguredAdminKey()) {
         sendHtml(res, 200, renderAdminSetupPage(), method, respHeaders);
@@ -5501,26 +5579,48 @@ export function createAppServer(options = {}) {
       }
 
       if (method === "GET" || method === "HEAD") {
+        const savedCookieToken = parseAdminCookie(req);
+        if (savedCookieToken && adminSessions.has(savedCookieToken)) {
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${savedCookieToken}` });
+          res.end();
+          return;
+        }
         const skipLoader = (req.url || "").includes("ready=1");
         sendHtml(res, 200, renderAdminLoginPage("", !skipLoader), method, respHeaders);
         return;
       }
 
       if (method === "POST") {
+        const ip = getClientIp(req);
+        const rl = adminLoginLimiter.check(ip);
+        if (!rl.allowed) {
+          sendHtml(
+            res,
+            429,
+            renderAdminLoginPage(`Muitas tentativas incorretas. Aguarde ${Math.ceil(rl.retryAfterSec / 60)} min e tente novamente.`, false)
+          );
+          return;
+        }
         let params;
         try {
           params = await readFormBody(req);
         } catch {
-          sendHtml(res, 413, renderAdminLoginPage("Requisição muito grande."));
+          sendHtml(res, 413, renderAdminLoginPage("Requisição muito grande.", false));
           return;
         }
         const providedKey = (params.get("admin_key") || "").trim();
         if (!verifyAdminLoginKey(providedKey)) {
-          sendHtml(res, 403, renderAdminLoginPage("Chave de acesso inválida."));
+          adminLoginLimiter.recordFailure(ip);
+          sendHtml(res, 403, renderAdminLoginPage("Chave de acesso inválida.", false));
           return;
         }
+        adminLoginLimiter.reset(ip);
         const adminToken = createAdminSession();
-        res.writeHead(303, { ...PRIVACY_HEADERS, Location: `/admin/${adminToken}` });
+        res.writeHead(303, {
+          ...PRIVACY_HEADERS,
+          "Set-Cookie": buildAdminCookie(adminToken, req),
+          Location: `/admin/${adminToken}`,
+        });
         res.end();
         return;
       }
@@ -5689,7 +5789,7 @@ export function createAppServer(options = {}) {
 
     // Painel autenticado do Admin (6 páginas separadas, sem limite de tempo)
     const adminMatch =
-      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|exportar-pedidos|exportar-csv|exportar-catalogo|exportar-backup|gerar-link|revogar-link|status-pedido|pagamento-pedido|verificar-pix|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|chat-enviar-link|chat-apagar-msg|chat-editar-msg|chat-reagir|chat-fixar|chat-limpar|chat-estender|encerrar-chat|perfil-admin|call-signal|adicionar-produto|editar-produto|pausar-produto|remover-produto|importar-catalogo|importar-backup|adicionar-cupom|remover-cupom|salvar-config|toggle-loja|testar-mp|testar-banco|push-inscrever|push-testar|sair))?(?:\/([A-Za-z0-9_-]{20,64}))?$/.exec(
+      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|imprimir|exportar-pedidos|exportar-csv|exportar-catalogo|exportar-backup|gerar-link|revogar-link|status-pedido|pagamento-pedido|verificar-pix|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|chat-enviar-link|chat-apagar-msg|chat-editar-msg|chat-reagir|chat-fixar|chat-limpar|chat-estender|encerrar-chat|perfil-admin|call-signal|adicionar-produto|editar-produto|pausar-produto|remover-produto|importar-catalogo|importar-backup|adicionar-cupom|remover-cupom|salvar-config|toggle-loja|testar-mp|testar-banco|push-inscrever|push-testar|sair))?(?:\/([A-Za-z0-9_-]{8,64}))?$/.exec(
         pathname
       );
     if (adminMatch) {
@@ -5699,6 +5799,16 @@ export function createAppServer(options = {}) {
       const adminSession = adminSessions.get(adminToken);
       if (!adminSession) {
         sendHtml(res, 403, renderAdminLoginPage("Sessão encerrada. Entre novamente com sua chave."), method, respHeaders);
+        return;
+      }
+
+      if (segment === "imprimir" && subToken && (method === "GET" || method === "HEAD")) {
+        const order = storedOrders.get(subToken.toUpperCase());
+        if (!order) {
+          sendHtml(res, 404, renderNotFoundPage(), method, respHeaders);
+          return;
+        }
+        sendHtml(res, 200, renderPrintableTicketHtml(order, appSettings.appName || "App Natal"), method, respHeaders);
         return;
       }
 
@@ -6340,7 +6450,12 @@ export function createAppServer(options = {}) {
           const name = (params.get("name") || "").trim().slice(0, 80);
           const priceValue = parseMoneyInput(params.get("price"));
           const description = (params.get("description") || "").trim().slice(0, 180);
+          const category = (params.get("category") || "").trim().slice(0, 32);
+          const rawStock = (params.get("stock") || "").trim();
+          const stockNum = rawStock === "" ? -1 : Number.parseInt(rawStock, 10);
+          const stock = Number.isInteger(stockNum) && stockNum >= 0 ? Math.min(9999, stockNum) : -1;
           const variants = parseVariantsInput(params.get("variants"));
+          const addons = parseProductAddons(params.get("addons_text") || "");
           const rawPhoto = (params.get("image_data") || "").trim();
           const validPhoto = rawPhoto && decodeValidatedImageDataUrl(rawPhoto) ? rawPhoto : "";
 
@@ -6352,11 +6467,14 @@ export function createAppServer(options = {}) {
             const newItem = {
               id: `item-${crypto.randomBytes(4).toString("hex")}`,
               name,
+              category,
+              stock,
               description,
               priceValue,
               price: formatBrl(priceValue),
               variants,
-              paused: false,
+              addons,
+              paused: stock === 0,
               imageData: validPhoto,
             };
             catalogItems = [...catalogItems, newItem];
@@ -6373,7 +6491,12 @@ export function createAppServer(options = {}) {
           const name = (params.get("name") || "").trim().slice(0, 80);
           const priceValue = parseMoneyInput(params.get("price"));
           const description = (params.get("description") || "").trim().slice(0, 180);
+          const category = (params.get("category") || "").trim().slice(0, 32);
+          const rawStock = (params.get("stock") || "").trim();
+          const stockNum = rawStock === "" ? -1 : Number.parseInt(rawStock, 10);
+          const stock = Number.isInteger(stockNum) && stockNum >= 0 ? Math.min(9999, stockNum) : -1;
           const variants = parseVariantsInput(params.get("variants"));
+          const addons = parseProductAddons(params.get("addons_text") || "");
           const rawPhoto = (params.get("image_data") || "").trim();
           const removePhoto = params.get("remove_photo") === "1";
 
@@ -6389,10 +6512,14 @@ export function createAppServer(options = {}) {
             catalogItems[idx] = {
               ...catalogItems[idx],
               name,
+              category,
+              stock,
               description,
               priceValue,
               price: formatBrl(priceValue),
               variants,
+              addons,
+              paused: stock === 0 ? true : catalogItems[idx].paused && stock < 0 ? true : stock > 0 ? false : catalogItems[idx].paused,
               imageData: nextPhoto,
             };
             persistCatalog();
@@ -6519,6 +6646,13 @@ export function createAppServer(options = {}) {
           const storeOpen = params.get("store_open") === "1";
           const allowDelivery = params.get("allow_delivery") === "1";
           const allowPickup = params.get("allow_pickup") === "1";
+          const allowScheduling = params.get("allow_scheduling") === "1";
+          const scheduleEnabled = params.get("schedule_enabled") === "1";
+          const openTimeRaw = (params.get("open_time") || "08:00").trim();
+          const closeTimeRaw = (params.get("close_time") || "22:00").trim();
+          const openTime = /^\d{2}:\d{2}$/.test(openTimeRaw) ? openTimeRaw : "08:00";
+          const closeTime = /^\d{2}:\d{2}$/.test(closeTimeRaw) ? closeTimeRaw : "22:00";
+          const prepTimeText = (params.get("prep_time_text") || "").trim().slice(0, 40);
           const pickupAddress =
             (params.get("pickup_address") || "").trim().slice(0, 220) ||
             "Retirada no local — combine o endereço e horário pelo chat do pedido.";
@@ -6576,6 +6710,11 @@ export function createAppServer(options = {}) {
               storeOpen,
               allowDelivery,
               allowPickup,
+              allowScheduling,
+              scheduleEnabled,
+              openTime,
+              closeTime,
+              prepTimeText,
               pickupAddress,
               deliveryCalcMode,
               deliveryZonesText,
@@ -6699,7 +6838,11 @@ export function createAppServer(options = {}) {
 
         if (action === "sair") {
           adminSessions.delete(adminToken);
-          res.writeHead(303, { ...respHeaders, Location: "/admin" });
+          res.writeHead(303, {
+            ...respHeaders,
+            "Set-Cookie": buildClearAdminCookie(req),
+            Location: "/admin",
+          });
           res.end();
           return;
         }

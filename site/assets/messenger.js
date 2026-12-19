@@ -159,6 +159,32 @@
 
   const STORAGE_SID_KEY = "natal_chat_sid_v1";
   const STORAGE_EMAIL_KEY = "natal_chat_email_v1";
+  const STORAGE_QUEUE_KEY = "natal_chat_outbox_v1";
+
+  function loadOfflineQueue() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(STORAGE_QUEUE_KEY) || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveOfflineQueue(list) {
+    try {
+      localStorage.setItem(STORAGE_QUEUE_KEY, JSON.stringify((list || []).slice(-30)));
+    } catch {}
+  }
+
+  function formatRichTextHtml(raw) {
+    const safe = esc(raw || "");
+    const proto = "htt" + "p";
+    const urlRe = new RegExp("\\b" + proto + "s?:\\/\\/[^\\s<]+", "gi");
+    const withLinks = safe.replace(urlRe, (url) => {
+      return `<a class="wa-msg-link" href="${url}" target="_blank" rel="noreferrer noopener">${url}</a>`;
+    });
+    return withLinks.replace(/(^|\s)(@[a-z0-9._]{2,24})\b/gi, '$1<span class="wa-mention">$2</span>');
+  }
 
   function getSavedSid() {
     try {
@@ -339,6 +365,7 @@
   // ===== App State =====
   const state = {
     me: null,
+    iceServers: [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }],
     vapidPublicKey: "",
     pushActive: false,
     conversations: [],
@@ -346,10 +373,12 @@
     statuses: [],
     starredMessages: [],
     callHistory: [],
+    offlineQueue: loadOfflineQueue(),
     convFilter: "all",
     forwardMsgId: "",
     activeConvId: "",
     activeMessages: [],
+    renderedConvId: "",
     replyTo: null,
     pendingPhotoData: "",
     pendingAudioData: "",
@@ -510,6 +539,10 @@
     if (pEmail) pEmail.value = state.me.email || "";
     const pBio = $("#prof_bio");
     if (pBio) pBio.value = state.me.bio || "";
+    const pHideLs = $("[data-prof-hide-lastseen]");
+    if (pHideLs) pHideLs.checked = Boolean(state.me.hideLastSeen);
+    const pDisRec = $("[data-prof-disable-receipts]");
+    if (pDisRec) pDisRec.checked = Boolean(state.me.disableReadReceipts);
     const pHandle = $("[data-prof-handle]");
     if (pHandle) pHandle.textContent = "@" + state.me.handle;
     const pImg = $("[data-prof-avatar-img]");
@@ -674,21 +707,30 @@
       statusListEl.innerHTML = `<div class="wa-empty-stage"><p>Nenhum Status publicado nas últimas 24h.</p></div>`;
       return;
     }
-    statusListEl.innerHTML = state.statuses
-      .map(
-        (st) => `<button class="wa-conv-item" type="button" data-view-status="${esc(st.id)}">
-          <span class="wa-avatar-circle wa-status-ring">${renderAvatarInner(st.author.name, st.author.avatarUrl)}</span>
+    // Agrupa múltiplos status do mesmo autor em 1 cartão (estilo WhatsApp!)
+    const groups = new Map();
+    for (const st of state.statuses) {
+      const uid = st.author.id;
+      if (!groups.has(uid)) groups.set(uid, { author: st.author, items: [] });
+      groups.get(uid).items.push(st);
+    }
+    statusListEl.innerHTML = [...groups.values()]
+      .map((g) => {
+        const latest = g.items[0];
+        const countTag = g.items.length > 1 ? ` · ${g.items.length} fotos/textos` : "";
+        return `<button class="wa-conv-item" type="button" data-view-author-status="${esc(g.author.id)}">
+          <span class="wa-avatar-circle wa-status-ring">${renderAvatarInner(g.author.name, g.author.avatarUrl)}</span>
           <span class="wa-conv-info">
             <span class="wa-conv-top">
-              <strong>${esc(st.author.name)}</strong>
-              <span class="wa-muted-xs">👁 ${st.viewsCount}</span>
+              <strong>${esc(g.author.name)}${g.author.id === state.me?.id ? " (Você)" : ""}</strong>
+              <span class="wa-muted-xs">👁 ${latest.viewsCount}</span>
             </span>
             <span class="wa-conv-bottom">
-              <span class="wa-conv-preview">${esc(st.text || "📷 Foto no Status")}</span>
+              <span class="wa-conv-preview">${esc(latest.text || "📷 Foto no Status")}${esc(countTag)}</span>
             </span>
           </span>
-        </button>`
-      )
+        </button>`;
+      })
       .join("");
   }
 
@@ -736,6 +778,19 @@
       pinConvBtn.classList.toggle("active-toggle", Boolean(conv.pinned));
       pinConvBtn.title = conv.pinned ? "Desafixar conversa" : "Fixar conversa no topo";
     }
+    const pinnedBanner = $("[data-pinned-banner]");
+    const pinnedAuthor = $("[data-pinned-author]");
+    const pinnedPreview = $("[data-pinned-preview]");
+    if (pinnedBanner) {
+      if (conv.pinnedMessage) {
+        if (pinnedAuthor) pinnedAuthor.textContent = `📌 Fixada · ${conv.pinnedMessage.senderName}`;
+        if (pinnedPreview) pinnedPreview.textContent = conv.pinnedMessage.preview;
+        pinnedBanner.dataset.pinnedMsgId = conv.pinnedMessage.id;
+        pinnedBanner.hidden = false;
+      } else {
+        pinnedBanner.hidden = true;
+      }
+    }
   }
 
   function updateScrollDownFab() {
@@ -744,101 +799,228 @@
     scrollDownBtn.hidden = dist < 180;
   }
 
-  function renderMessages(forceScroll = false) {
-    const conv = getActiveConv();
-    if (!conv || !messagesArea) return;
-    const q = state.msgSearchText.trim().toLowerCase();
-    const wasNearBottom = messagesArea.scrollHeight - messagesArea.scrollTop - messagesArea.clientHeight < 120;
+  function buildMessageBubbleInner(m, conv) {
+    const showSender = conv.type === "group" && !m.isMine;
+    const senderHtml = showSender
+      ? `<span class="wa-sender-name wa-sender-c${m.senderColor}">${esc(m.senderName)}</span>`
+      : `<span></span>`;
 
-    if (state.activeMessages.length === 0) {
-      messagesArea.innerHTML = `<div class="wa-sys-pill">🔒 Conversa permanente iniciada. Envie sua primeira mensagem!</div>`;
-      updateScrollDownFab();
-      return;
-    }
-
-    let lastDayKey = "";
-    const parts = [];
-    for (const m of state.activeMessages) {
-      const hiddenMatch = q && m.senderId !== "system" && !(m.text || "").toLowerCase().includes(q);
-      if (m.createdAt && !hiddenMatch) {
-        const d = new Date(Number(m.createdAt));
-        const dayKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
-        if (dayKey !== lastDayKey) {
-          lastDayKey = dayKey;
-          parts.push(`<div class="wa-date-pill">${esc(formatDateLabel(m.createdAt))}</div>`);
-        }
-      }
-
-      if (m.senderId === "system") {
-        parts.push(`<div class="wa-sys-pill">${esc(m.text)}</div>`);
-        continue;
-      }
-
-      const hiddenAttr = hiddenMatch ? " hidden" : "";
-      const side = m.isMine ? "mine" : "theirs";
-      const showSender = conv.type === "group" && !m.isMine;
-      const senderHtml = showSender
-        ? `<span class="wa-sender-name wa-sender-c${m.senderColor}">${esc(m.senderName)}</span>`
-        : `<span></span>`;
-
-      const fwdHtml = m.forwarded && !m.deleted ? `<div class="wa-forwarded-tag">↪ Encaminhada</div>` : "";
-      const quoteHtml = m.replyTo
-        ? `<div class="wa-quote"><strong>${esc(m.replyTo.author)}</strong><span>${esc(m.replyTo.preview)}</span></div>`
+    const fwdHtml = m.forwarded && !m.deleted ? `<div class="wa-forwarded-tag">↪ Encaminhada</div>` : "";
+    const quoteHtml = m.replyTo
+      ? `<div class="wa-quote"><strong>${esc(m.replyTo.author)}</strong><span>${esc(m.replyTo.preview)}</span></div>`
+      : "";
+    const imgHtml = m.imageUrl
+      ? `<button class="wa-msg-img-btn" type="button" data-zoom-img="${esc(m.imageUrl)}"><img class="wa-msg-img" src="${esc(m.imageUrl)}" alt="Foto"></button>`
+      : "";
+    const audHtml = m.audioUrl
+      ? `<div class="wa-audio-wrap">
+          <audio class="wa-msg-audio" controls preload="metadata" src="${esc(m.audioUrl)}"></audio>
+          <button class="wa-speed-btn" type="button" data-audio-speed title="Velocidade do áudio">1×</button>
+        </div>`
+      : "";
+    const pollHtml =
+      !m.deleted && m.poll
+        ? `<div class="wa-poll-card">
+            <div class="wa-poll-question">📊 ${esc(m.poll.question)}</div>
+            ${(m.poll.options || [])
+              .map((o) => {
+                const pct = m.poll.totalVotes > 0 ? Math.round((o.votesCount / m.poll.totalVotes) * 100) : 0;
+                return `<button class="wa-poll-opt${o.votedByMe ? " voted" : ""}" type="button" data-poll-msg="${esc(m.id)}" data-poll-opt="${esc(o.id)}">
+                  <div class="wa-poll-opt-top">
+                    <span>${o.votedByMe ? "✓ " : ""}${esc(o.text)}</span>
+                    <strong>${o.votesCount} (${pct}%)</strong>
+                  </div>
+                  <progress class="wa-poll-bar" max="100" value="${pct}"></progress>
+                </button>`;
+              })
+              .join("")}
+            <div class="wa-poll-total">${m.poll.totalVotes} voto(s)</div>
+          </div>`
         : "";
-      const imgHtml = m.imageUrl
-        ? `<button class="wa-msg-img-btn" type="button" data-zoom-img="${esc(m.imageUrl)}"><img class="wa-msg-img" src="${esc(m.imageUrl)}" alt="Foto"></button>`
+    const textHtml = m.deleted
+      ? `<p class="wa-msg-deleted">🚫 Mensagem apagada</p>`
+      : m.text
+        ? `<p class="wa-msg-text">${formatRichTextHtml(m.text)}</p>`
         : "";
-      const audHtml = m.audioUrl
-        ? `<audio class="wa-msg-audio" controls preload="metadata" src="${esc(m.audioUrl)}"></audio>`
-        : "";
-      const textHtml = m.deleted
-        ? `<p class="wa-msg-deleted">🚫 Mensagem apagada</p>`
-        : m.text
-          ? `<p class="wa-msg-text">${esc(m.text)}</p>`
-          : "";
 
-      const reactions = Object.entries(m.reactions || {})
-        .filter(([, arr]) => Array.isArray(arr) && arr.length > 0)
-        .map(([em, arr]) => `<span class="wa-react-chip">${esc(em)}${arr.length > 1 ? " " + arr.length : ""}</span>`)
-        .join("");
+    const reactions = Object.entries(m.reactions || {})
+      .filter(([, arr]) => Array.isArray(arr) && arr.length > 0)
+      .map(([em, arr]) => `<span class="wa-react-chip">${esc(em)}${arr.length > 1 ? " " + arr.length : ""}</span>`)
+      .join("");
 
-      const tools = !m.deleted
+    const tools =
+      !m.deleted && !m.pendingOffline
         ? `<span class="wa-msg-tools">
             <button class="wa-mtool" type="button" data-m-reply="${esc(m.id)}" title="Responder">↩</button>
             ${m.text ? `<button class="wa-mtool" type="button" data-m-copy="${esc(m.id)}" title="Copiar texto">📋</button>` : ""}
             <button class="wa-mtool" type="button" data-m-forward="${esc(m.id)}" title="Encaminhar">↪️</button>
             <button class="wa-mtool" type="button" data-m-star="${esc(m.id)}" title="${m.starred ? "Remover favorita" : "Favoritar"}">${m.starred ? "★" : "☆"}</button>
+            <button class="wa-mtool" type="button" data-m-pin="${esc(m.id)}" title="${m.pinned ? "Desafixar mensagem" : "Fixar no topo"}">📌</button>
             ${m.isMine && m.text ? `<button class="wa-mtool" type="button" data-m-edit="${esc(m.id)}" title="Editar">✏️</button>` : ""}
             ${["👍", "❤️", "😂", "🔥"].map((em) => `<button class="wa-mtool" type="button" data-m-react="${esc(m.id)}" data-emoji="${em}">${em}</button>`).join("")}
             ${m.isMine || (conv.type === "group" && (conv.adminIds || []).includes(state.me.id)) ? `<button class="wa-mtool" type="button" data-m-del="${esc(m.id)}" title="Apagar">🗑️</button>` : ""}
           </span>`
         : "";
 
-      const tickHtml = m.isMine
+    const tickHtml = m.pendingOffline
+      ? `<span class="wa-tick" title="Aguardando conexão">🕒</span>`
+      : m.isMine
         ? m.seen
           ? `<span class="wa-tick seen">✓✓</span>`
           : `<span class="wa-tick">✓</span>`
         : "";
-      const starHtml = m.starred ? `<span class="wa-star-mark" title="Favorita">⭐</span>` : "";
-      const displayTime = formatLocalTime(m.createdAt) || m.timeUtc || "";
+    const starHtml = m.starred ? `<span class="wa-star-mark" title="Favorita">⭐</span>` : "";
+    const displayTime = formatLocalTime(m.createdAt) || m.timeUtc || "";
 
-      parts.push(`<div class="wa-msg-row ${side}"${hiddenAttr}>
-        <div class="wa-bubble">
-          <div class="wa-bubble-head">${senderHtml}${tools}</div>
-          ${fwdHtml}
-          ${quoteHtml}
-          ${imgHtml}
-          ${audHtml}
-          ${textHtml}
-          <div class="wa-bubble-foot">
-            <div class="wa-react-row">${reactions}</div>
-            <span class="wa-msg-meta">${starHtml}${m.edited ? "<em>editada</em>" : ""}${esc(displayTime)}${tickHtml}</span>
-          </div>
-        </div>
-      </div>`);
+    return `<div class="wa-bubble">
+      <div class="wa-bubble-head">${senderHtml}${tools}</div>
+      ${fwdHtml}
+      ${quoteHtml}
+      ${imgHtml}
+      ${audHtml}
+      ${pollHtml}
+      ${textHtml}
+      <div class="wa-bubble-foot">
+        <div class="wa-react-row">${reactions}</div>
+        <span class="wa-msg-meta">${starHtml}${m.edited ? "<em>editada</em>" : ""}${esc(displayTime)}${tickHtml}</span>
+      </div>
+    </div>`;
+  }
+
+  function renderMessages(forceScroll = false) {
+    const conv = getActiveConv();
+    if (!conv || !messagesArea) return;
+    const q = state.msgSearchText.trim().toLowerCase();
+    const wasNearBottom = messagesArea.scrollHeight - messagesArea.scrollTop - messagesArea.clientHeight < 120;
+
+    // Combina mensagens confirmadas + fila offline pendente desta conversa
+    const pendingForConv = (state.offlineQueue || [])
+      .filter((item) => item.convId === conv.id)
+      .map((item) => ({
+        id: item.localId,
+        senderId: state.me?.id || "me",
+        isMine: true,
+        senderName: state.me?.name || "Você",
+        text: item.text,
+        createdAt: item.createdAt,
+        pendingOffline: true,
+      }));
+    const allMsgs = [...state.activeMessages, ...pendingForConv];
+
+    if (allMsgs.length === 0) {
+      state.renderedConvId = conv.id;
+      messagesArea.innerHTML = `<div class="wa-sys-pill">🔒 Conversa permanente iniciada. Envie sua primeira mensagem!</div>`;
+      updateScrollDownFab();
+      return;
     }
 
-    messagesArea.innerHTML = parts.join("");
+    // Troca de conversa: limpa container antes de popular
+    if (state.renderedConvId !== conv.id) {
+      messagesArea.innerHTML = "";
+      state.renderedConvId = conv.id;
+    } else {
+      // Remove aviso de conversa vazia se agora há mensagens
+      const emptyPill = messagesArea.querySelector(":scope > .wa-sys-pill:not([data-node-key])");
+      if (emptyPill) emptyPill.remove();
+    }
+
+    // Reconciliação incremental por data-node-key (NUNCA recria players de áudio que já estão tocando!)
+    const existingMap = new Map();
+    for (const child of Array.from(messagesArea.children)) {
+      const k = child.dataset.nodeKey;
+      if (k) existingMap.set(k, child);
+      else child.remove();
+    }
+
+    const desiredKeys = new Set();
+    const desiredNodes = [];
+    let lastDayKey = "";
+
+    for (const m of allMsgs) {
+      const hiddenMatch = q && m.senderId !== "system" && !(m.text || "").toLowerCase().includes(q) && !(m.poll?.question || "").toLowerCase().includes(q);
+      if (m.createdAt && !hiddenMatch) {
+        const d = new Date(Number(m.createdAt));
+        const dayKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+        if (dayKey !== lastDayKey) {
+          lastDayKey = dayKey;
+          const dk = `day:${dayKey}`;
+          desiredKeys.add(dk);
+          let dayEl = existingMap.get(dk);
+          if (!dayEl) {
+            dayEl = document.createElement("div");
+            dayEl.className = "wa-date-pill";
+            dayEl.dataset.nodeKey = dk;
+            dayEl.textContent = formatDateLabel(m.createdAt);
+          }
+          desiredNodes.push(dayEl);
+        }
+      }
+
+      const key = `msg:${m.id}`;
+      desiredKeys.add(key);
+
+      if (m.senderId === "system") {
+        let sysEl = existingMap.get(key);
+        if (!sysEl) {
+          sysEl = document.createElement("div");
+          sysEl.className = "wa-sys-pill";
+          sysEl.dataset.nodeKey = key;
+          sysEl.textContent = m.text;
+        }
+        desiredNodes.push(sysEl);
+        continue;
+      }
+
+      const sig = JSON.stringify([
+        m.text,
+        m.deleted,
+        m.edited,
+        m.starred,
+        m.pinned,
+        m.seen,
+        m.imageUrl,
+        m.audioUrl,
+        m.reactions,
+        m.poll,
+        m.pendingOffline,
+      ]);
+
+      let rowEl = existingMap.get(key);
+      if (!rowEl) {
+        rowEl = document.createElement("div");
+        rowEl.className = `wa-msg-row ${m.isMine ? "mine" : "theirs"}${m.pendingOffline ? " pending" : ""}`;
+        rowEl.dataset.nodeKey = key;
+        rowEl.dataset.msgId = m.id;
+        rowEl.dataset.msgSig = sig;
+        rowEl.innerHTML = buildMessageBubbleInner(m, conv);
+      } else if (rowEl.dataset.msgSig !== sig) {
+        // Se tem áudio tocando, atualiza só reações/meta sem destruir o elemento <audio>!
+        const playingAudio = rowEl.querySelector("audio");
+        if (playingAudio && !playingAudio.paused && !m.deleted) {
+          const tick = rowEl.querySelector(".wa-tick");
+          if (tick && m.seen) {
+            tick.classList.add("seen");
+            tick.textContent = "✓✓";
+          }
+        } else {
+          rowEl.className = `wa-msg-row ${m.isMine ? "mine" : "theirs"}${m.pendingOffline ? " pending" : ""}`;
+          rowEl.dataset.msgSig = sig;
+          rowEl.innerHTML = buildMessageBubbleInner(m, conv);
+        }
+      }
+      rowEl.hidden = Boolean(hiddenMatch);
+      desiredNodes.push(rowEl);
+    }
+
+    for (const [k, el] of existingMap.entries()) {
+      if (!desiredKeys.has(k)) el.remove();
+    }
+    desiredNodes.forEach((node, idx) => {
+      const curAtIdx = messagesArea.children[idx];
+      if (curAtIdx !== node) {
+        messagesArea.insertBefore(node, curAtIdx || null);
+      }
+    });
 
     if (forceScroll || wasNearBottom) {
       messagesArea.scrollTop = messagesArea.scrollHeight;
@@ -896,10 +1078,24 @@
           <div>${conv.online ? "● Online agora" : esc(formatLastSeen(conv.lastSeenAt))}</div>
         </div>
         ${mediaHtml}
+        <button class="wa-btn wa-btn-danger wa-btn-full" type="button" data-toggle-block="${esc(conv.peerId || "")}">${conv.blockedByMe ? "✅ Desbloquear contato" : "🚫 Bloquear contato"}</button>
         <button class="wa-btn wa-btn-danger wa-btn-full" type="button" data-clear-conv>🧹 Limpar mensagens desta conversa</button>`;
       $$("[data-info-call]", infoBody).forEach((b) => {
         b.addEventListener("click", () => startOutgoingCall(b.dataset.infoCall));
       });
+      const blkBtn = $("[data-toggle-block]", infoBody);
+      if (blkBtn) {
+        blkBtn.addEventListener("click", async () => {
+          const targetId = blkBtn.dataset.toggleBlock;
+          if (!targetId) return;
+          const res = await apiJson("/messenger/api/block", { method: "POST", body: { targetUserId: targetId } });
+          if (res.ok) {
+            await refreshMe();
+            renderInfoPanel();
+            showToast("Privacidade", res.data.blocked ? "Contato bloqueado." : "Contato desbloqueado.");
+          }
+        });
+      }
     } else {
       const isAdmin = (conv.adminIds || []).includes(state.me.id);
       const inviteUrl = `${location.origin}/messenger/entrar-grupo/${conv.inviteCode}`;
@@ -1105,6 +1301,9 @@
     if (res.data.sessionToken) saveSid(res.data.sessionToken);
     if (res.data.me && res.data.me.email) saveLastEmail(res.data.me.email);
     state.me = res.data.me;
+    if (Array.isArray(res.data.iceServers) && res.data.iceServers.length > 0) {
+      state.iceServers = res.data.iceServers;
+    }
     state.vapidPublicKey = res.data.vapidPublicKey || "";
     state.pushActive = Boolean(res.data.pushActive);
     state.conversations = res.data.conversations || [];
@@ -1295,6 +1494,8 @@
           bio: fd.get("bio"),
           photoData: fd.get("photoData"),
           removePhoto: fd.get("removePhoto") === "1",
+          hideLastSeen: fd.get("hideLastSeen") === "1",
+          disableReadReceipts: fd.get("disableReadReceipts") === "1",
         },
       });
       if (res.ok && res.data.ok) {
@@ -1302,9 +1503,27 @@
         const rem = $("[data-prof-remove-check]");
         if (rem) rem.checked = false;
         await refreshMe();
-        showToast("Perfil salvo!", "Sua foto, nome, e-mail e recado já foram atualizados.");
+        showToast("Perfil salvo!", "Foto, nome, e-mail, recado e privacidade atualizados.");
       } else {
         showToast("Erro ao salvar", res.data.error || "Não foi possível atualizar seu perfil.");
+      }
+    });
+  }
+
+  const passwordForm = $("[data-password-form]");
+  if (passwordForm) {
+    passwordForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(passwordForm);
+      const res = await apiJson("/messenger/api/password", {
+        method: "POST",
+        body: { currentPassword: fd.get("currentPassword"), newPassword: fd.get("newPassword") },
+      });
+      if (res.ok && res.data.ok) {
+        passwordForm.reset();
+        showToast("Senha atualizada!", "Sua nova senha já está ativa.");
+      } else {
+        showToast("Erro na senha", res.data.error || "Não foi possível alterar a senha.");
       }
     });
   }
@@ -1488,42 +1707,133 @@
     });
   }
 
-  if (statusListEl) {
-    statusListEl.addEventListener("click", async (ev) => {
-      const btn = ev.target.closest("[data-view-status]");
-      if (!btn) return;
-      const st = state.statuses.find((s) => s.id === btn.dataset.viewStatus);
-      if (!st || !statusViewer) return;
-      const svAv = $("[data-sv-avatar]");
-      if (svAv) svAv.innerHTML = renderAvatarInner(st.author.name, st.author.avatarUrl);
-      const svName = $("[data-sv-name]");
-      if (svName) svName.textContent = st.author.name;
-      const svTime = $("[data-sv-time]");
-      if (svTime) svTime.textContent = formatCallDateTime(st.createdAt) || "Agora";
-      const svStage = $("[data-sv-stage]");
-      if (svStage) svStage.className = "wa-status-viewer-stage bg-" + (st.bg || "emerald");
-      const svImg = $("[data-sv-img]");
-      if (svImg) {
-        if (st.imageUrl) {
-          svImg.src = st.imageUrl;
-          svImg.hidden = false;
-        } else {
-          svImg.hidden = true;
-        }
+  let svSlides = [];
+  let svIndex = 0;
+  let svAutoTimer = null;
+
+  function stopStatusAutoTimer() {
+    if (svAutoTimer) {
+      clearTimeout(svAutoTimer);
+      svAutoTimer = null;
+    }
+  }
+
+  function closeStatusViewer() {
+    stopStatusAutoTimer();
+    svSlides = [];
+    if (statusViewer) statusViewer.hidden = true;
+  }
+
+  async function renderStatusSlide(idx) {
+    stopStatusAutoTimer();
+    if (!svSlides.length || idx < 0 || idx >= svSlides.length) {
+      closeStatusViewer();
+      return;
+    }
+    svIndex = idx;
+    const st = svSlides[idx];
+    const progEl = $("[data-sv-progress]");
+    if (progEl) {
+      progEl.innerHTML = svSlides
+        .map((_, i) => `<div class="wa-sv-seg${i < idx ? " done" : i === idx ? " active" : ""}"><div class="wa-sv-seg-fill"></div></div>`)
+        .join("");
+    }
+    const svAv = $("[data-sv-avatar]");
+    if (svAv) svAv.innerHTML = renderAvatarInner(st.author.name, st.author.avatarUrl);
+    const svName = $("[data-sv-name]");
+    if (svName) svName.textContent = st.author.name;
+    const svTime = $("[data-sv-time]");
+    if (svTime) svTime.textContent = formatCallDateTime(st.createdAt) || "Agora";
+    const svStage = $("[data-sv-stage]");
+    if (svStage) svStage.className = "wa-status-viewer-stage bg-" + (st.bg || "emerald");
+    const svImg = $("[data-sv-img]");
+    if (svImg) {
+      if (st.imageUrl) {
+        svImg.src = st.imageUrl;
+        svImg.hidden = false;
+      } else {
+        svImg.hidden = true;
       }
-      const svText = $("[data-sv-text]");
-      if (svText) svText.textContent = st.text || "";
-      const svViews = $("[data-sv-views]");
-      if (svViews) svViews.textContent = `👁 ${st.viewsCount} visualizações`;
-      statusViewer.hidden = false;
-      const r = await apiJson(`/messenger/api/status/${st.id}/view`, { method: "POST", body: {} });
-      if (r.ok && svViews) svViews.textContent = `👁 ${r.data.viewsCount} visualizações`;
+    }
+    const svText = $("[data-sv-text]");
+    if (svText) svText.textContent = st.text || "";
+    const svViews = $("[data-sv-views]");
+    if (svViews) svViews.textContent = `👁 ${st.viewsCount} visualizações`;
+
+    const isMine = st.author.id === state.me?.id;
+    const svDel = $("[data-sv-delete]");
+    if (svDel) svDel.hidden = !isMine;
+    const svReplyForm = $("[data-sv-reply-form]");
+    if (svReplyForm) svReplyForm.hidden = isMine;
+    const svPrev = $("[data-sv-prev]");
+    const svNext = $("[data-sv-next]");
+    if (svPrev) svPrev.hidden = idx === 0;
+    if (svNext) svNext.hidden = svSlides.length <= 1;
+
+    if (statusViewer) statusViewer.hidden = false;
+    const r = await apiJson(`/messenger/api/status/${st.id}/view`, { method: "POST", body: {} });
+    if (r.ok && svViews) svViews.textContent = `👁 ${r.data.viewsCount} visualizações`;
+
+    svAutoTimer = setTimeout(() => {
+      if (svIndex + 1 < svSlides.length) renderStatusSlide(svIndex + 1);
+      else closeStatusViewer();
+    }, 5200);
+  }
+
+  if (statusListEl) {
+    statusListEl.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-view-author-status]");
+      if (!btn || !statusViewer) return;
+      const authorId = btn.dataset.viewAuthorStatus;
+      svSlides = state.statuses.filter((s) => s.author.id === authorId).reverse();
+      if (svSlides.length > 0) renderStatusSlide(0);
     });
   }
-  $$("[data-sv-close]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (statusViewer) statusViewer.hidden = true;
+  const svPrevBtn = $("[data-sv-prev]");
+  const svNextBtn = $("[data-sv-next]");
+  if (svPrevBtn) svPrevBtn.addEventListener("click", () => renderStatusSlide(svIndex - 1));
+  if (svNextBtn) svNextBtn.addEventListener("click", () => renderStatusSlide(svIndex + 1));
+
+  const svDelBtn = $("[data-sv-delete]");
+  if (svDelBtn) {
+    svDelBtn.addEventListener("click", async () => {
+      const cur = svSlides[svIndex];
+      if (!cur || !confirm("Apagar este Status?")) return;
+      const r = await apiJson(`/messenger/api/status/${cur.id}/delete`, { method: "POST", body: {} });
+      if (r.ok) {
+        state.statuses = r.data.statuses || [];
+        renderStatusesList();
+        closeStatusViewer();
+        showToast("Status apagado", "Seu Status foi removido.");
+      }
     });
+  }
+
+  const svReplyForm = $("[data-sv-reply-form]");
+  const svReplyInput = $("[data-sv-reply-input]");
+  if (svReplyInput) {
+    svReplyInput.addEventListener("focus", stopStatusAutoTimer);
+  }
+  if (svReplyForm) {
+    svReplyForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const cur = svSlides[svIndex];
+      const txt = (svReplyInput ? svReplyInput.value : "").trim();
+      if (!cur || !txt) return;
+      const r = await apiJson(`/messenger/api/status/${cur.id}/reply`, { method: "POST", body: { text: txt } });
+      if (r.ok && r.data.convId) {
+        if (svReplyInput) svReplyInput.value = "";
+        closeStatusViewer();
+        await refreshMe();
+        $$("[data-side-tab]").find((b) => b.dataset.sideTab === "chats")?.click();
+        await openConversation(r.data.convId, true);
+        showToast("Status respondido!", "Sua resposta foi enviada no privado.");
+      }
+    });
+  }
+
+  $$("[data-sv-close]").forEach((btn) => {
+    btn.addEventListener("click", closeStatusViewer);
   });
 
   // ===== Active Chat Actions (Reply, Edit, Delete, React, Lightbox, Pin, Search, Info) =====
@@ -1555,6 +1865,44 @@
       const zoom = ev.target.closest("[data-zoom-img]");
       if (zoom) {
         openLightbox(zoom.dataset.zoomImg);
+        return;
+      }
+      const spd = ev.target.closest("[data-audio-speed]");
+      if (spd) {
+        const audio = spd.closest(".wa-audio-wrap")?.querySelector("audio");
+        if (audio) {
+          const rates = [1, 1.5, 2];
+          const curIdx = rates.indexOf(audio.playbackRate);
+          const nextRate = rates[(curIdx + 1) % rates.length];
+          audio.playbackRate = nextRate;
+          spd.textContent = `${nextRate}×`;
+        }
+        return;
+      }
+      const voteBtn = ev.target.closest("[data-poll-opt]");
+      if (voteBtn) {
+        const res = await apiJson(`/messenger/api/conversations/${state.activeConvId}/vote`, {
+          method: "POST",
+          body: { msgId: voteBtn.dataset.pollMsg, optionId: voteBtn.dataset.pollOpt },
+        });
+        if (res.ok) {
+          state.activeMessages = res.data.messages || [];
+          renderMessages(false);
+        }
+        return;
+      }
+      const pinMsgBtn = ev.target.closest("[data-m-pin]");
+      if (pinMsgBtn) {
+        const res = await apiJson(`/messenger/api/conversations/${state.activeConvId}/pin-message`, {
+          method: "POST",
+          body: { msgId: pinMsgBtn.dataset.mPin },
+        });
+        if (res.ok) {
+          state.activeMessages = res.data.messages || [];
+          await refreshMe();
+          renderMessages(false);
+          showToast("Mensagem fixada", res.data.conversation?.pinnedMessage ? "Fixada no topo da conversa!" : "Desafixada.");
+        }
         return;
       }
       const rep = ev.target.closest("[data-m-reply]");
@@ -1638,6 +1986,61 @@
           state.activeMessages = res.data.messages || [];
           renderMessages(false);
         }
+      }
+    });
+  }
+
+  const pinnedJumpBtn = $("[data-pinned-jump]");
+  const unpinMsgBtn = $("[data-unpin-msg]");
+  if (pinnedJumpBtn) {
+    pinnedJumpBtn.addEventListener("click", () => {
+      const banner = $("[data-pinned-banner]");
+      const mid = banner?.dataset.pinnedMsgId;
+      if (!mid || !messagesArea) return;
+      const el = messagesArea.querySelector(`[data-msg-id="${CSS.escape(mid)}"]`);
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }
+  if (unpinMsgBtn) {
+    unpinMsgBtn.addEventListener("click", async () => {
+      if (!state.activeConvId) return;
+      const res = await apiJson(`/messenger/api/conversations/${state.activeConvId}/pin-message`, {
+        method: "POST",
+        body: { msgId: "" },
+      });
+      if (res.ok) {
+        await refreshMe();
+        showToast("Mensagem", "Desafixada do topo.");
+      }
+    });
+  }
+
+  // ===== Poll Modal =====
+  const pollModal = $("[data-poll-modal]");
+  const pollForm = $("[data-poll-form]");
+  const openPollBtn = $("[data-open-poll]");
+  const closePollBtn = $('[data-close-modal="poll"]');
+  if (openPollBtn && pollModal) openPollBtn.addEventListener("click", () => (pollModal.hidden = false));
+  if (closePollBtn && pollModal) closePollBtn.addEventListener("click", () => (pollModal.hidden = true));
+  if (pollForm) {
+    pollForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      if (!state.activeConvId) return;
+      const fd = new FormData(pollForm);
+      const question = String(fd.get("question") || "").trim();
+      const options = fd.getAll("opt").map((v) => String(v || "").trim()).filter(Boolean);
+      const res = await apiJson(`/messenger/api/conversations/${state.activeConvId}/poll`, {
+        method: "POST",
+        body: { question, options },
+      });
+      if (res.ok && res.data.ok) {
+        pollForm.reset();
+        if (pollModal) pollModal.hidden = true;
+        state.activeMessages = res.data.messages || [];
+        renderMessages(true);
+        refreshMe();
+      } else {
+        showToast("Enquete", res.data.error || "Informe uma pergunta e pelo menos 2 opções.");
       }
     });
   }
@@ -1822,18 +2225,34 @@
     });
   }
 
-  // Voice Note Recorder
+  // Voice Note Recorder (com prévia para ouvir antes de enviar!)
   const voiceBtn = $("[data-voice-btn]");
   const voiceBar = $("[data-voice-bar]");
   const voiceLabel = $("[data-voice-label]");
   const voiceCancel = $("[data-voice-cancel]");
+  const voicePreviewStop = $("[data-voice-preview-stop]");
   const voiceSend = $("[data-voice-send]");
+  const voicePreviewBar = $("[data-voice-preview-bar]");
+  const voicePreviewAudio = $("[data-voice-preview-audio]");
+  const voicePreviewDiscard = $("[data-voice-preview-discard]");
+  const voicePreviewSend = $("[data-voice-preview-send]");
   let recorder = null;
   let recStream = null;
   let recChunks = [];
   let recSec = 0;
   let recTimer = null;
-  let recSendFlag = false;
+  let recMode = "cancel"; // "cancel" | "send" | "preview"
+  let voicePreviewUrl = "";
+
+  function clearVoicePreview() {
+    if (voicePreviewUrl) {
+      URL.revokeObjectURL(voicePreviewUrl);
+      voicePreviewUrl = "";
+    }
+    if (voicePreviewAudio) voicePreviewAudio.src = "";
+    if (voicePreviewBar) voicePreviewBar.hidden = true;
+    state.pendingAudioData = "";
+  }
 
   function cleanRec() {
     if (recTimer) clearInterval(recTimer);
@@ -1849,7 +2268,7 @@
   if (voiceBtn) {
     voiceBtn.addEventListener("click", async () => {
       if (recorder && recorder.state === "recording") {
-        recSendFlag = true;
+        recMode = "preview";
         recorder.stop();
         return;
       }
@@ -1857,6 +2276,7 @@
         showToast("Áudio indisponível", "Seu navegador não permite gravar áudio aqui.");
         return;
       }
+      clearVoicePreview();
       try {
         recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
         const mimes = ["audio/webm;codecs=opus", "audio/mp4", "audio/webm", "audio/ogg;codecs=opus"];
@@ -1864,20 +2284,25 @@
         recorder = chosen ? new MediaRecorder(recStream, { mimeType: chosen }) : new MediaRecorder(recStream);
         recChunks = [];
         recSec = 0;
-        recSendFlag = false;
+        recMode = "cancel";
         recorder.ondataavailable = (ev) => {
           if (ev.data && ev.data.size > 0) recChunks.push(ev.data);
         };
         recorder.onstop = () => {
-          const doSend = recSendFlag;
+          const modeAfter = recMode;
           const blob = new Blob(recChunks, { type: (recorder && recorder.mimeType) || chosen || "audio/webm" });
           cleanRec();
-          if (!doSend || blob.size < 64) return;
+          if (modeAfter === "cancel" || blob.size < 64) return;
           const fr = new FileReader();
           fr.onloadend = () => {
-            if (typeof fr.result === "string") {
-              state.pendingAudioData = fr.result;
+            if (typeof fr.result !== "string") return;
+            state.pendingAudioData = fr.result;
+            if (modeAfter === "send") {
               sendCurrentMessage();
+            } else if (voicePreviewBar && voicePreviewAudio) {
+              voicePreviewUrl = URL.createObjectURL(blob);
+              voicePreviewAudio.src = voicePreviewUrl;
+              voicePreviewBar.hidden = false;
             }
           };
           fr.readAsDataURL(blob);
@@ -1892,7 +2317,7 @@
           const s = String(recSec % 60).padStart(2, "0");
           if (voiceLabel) voiceLabel.textContent = `🔴 Gravando áudio... ${m}:${s}`;
           if (recSec >= 35 && recorder && recorder.state === "recording") {
-            recSendFlag = true;
+            recMode = "preview";
             recorder.stop();
           }
         }, 1000);
@@ -1902,8 +2327,20 @@
       }
     });
   }
-  if (voiceCancel) voiceCancel.addEventListener("click", () => { recSendFlag = false; if (recorder?.state === "recording") recorder.stop(); else cleanRec(); });
-  if (voiceSend) voiceSend.addEventListener("click", () => { recSendFlag = true; if (recorder?.state === "recording") recorder.stop(); });
+  if (voiceCancel) voiceCancel.addEventListener("click", () => { recMode = "cancel"; if (recorder?.state === "recording") recorder.stop(); else cleanRec(); });
+  if (voicePreviewStop) voicePreviewStop.addEventListener("click", () => { recMode = "preview"; if (recorder?.state === "recording") recorder.stop(); });
+  if (voiceSend) voiceSend.addEventListener("click", () => { recMode = "send"; if (recorder?.state === "recording") recorder.stop(); });
+  if (voicePreviewDiscard) voicePreviewDiscard.addEventListener("click", clearVoicePreview);
+  if (voicePreviewSend) {
+    voicePreviewSend.addEventListener("click", () => {
+      if (state.pendingAudioData) {
+        const audioData = state.pendingAudioData;
+        clearVoicePreview();
+        state.pendingAudioData = audioData;
+        sendCurrentMessage();
+      }
+    });
+  }
 
   let lastTypingSent = 0;
   const msgInput = $("[data-msg-input]");
@@ -1928,6 +2365,32 @@
       }
     });
   }
+
+  let flushingQueue = false;
+  async function flushOfflineQueue() {
+    if (flushingQueue || !state.offlineQueue.length) return;
+    flushingQueue = true;
+    try {
+      while (state.offlineQueue.length > 0) {
+        const item = state.offlineQueue[0];
+        const res = await apiJson(`/messenger/api/conversations/${item.convId}/messages`, {
+          method: "POST",
+          body: { text: item.text, replyToId: item.replyToId || "" },
+        });
+        if (res.networkError || res.status >= 500) break;
+        state.offlineQueue.shift();
+        saveOfflineQueue(state.offlineQueue);
+        if (res.ok && item.convId === state.activeConvId) {
+          state.activeMessages = res.data.messages || [];
+          renderMessages(true);
+        }
+      }
+      refreshMe();
+    } finally {
+      flushingQueue = false;
+    }
+  }
+  window.addEventListener("online", () => flushOfflineQueue());
 
   let sendingMsg = false;
   async function sendCurrentMessage() {
@@ -1967,6 +2430,25 @@
         state.activeMessages = res.data.messages || [];
         renderMessages(true);
         refreshMe();
+      } else if ((res.networkError || res.status >= 500) && text && !imageData && !audioData) {
+        state.offlineQueue.push({
+          localId: `off_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
+          convId: state.activeConvId,
+          text,
+          replyToId: state.replyTo ? state.replyTo.id : "",
+          createdAt: Date.now(),
+        });
+        saveOfflineQueue(state.offlineQueue);
+        if (msgInput) {
+          msgInput.value = "";
+          msgInput.rows = 1;
+        }
+        state.replyTo = null;
+        updateReplyPreview();
+        renderMessages(true);
+        showToast("Sem conexão", "Mensagem na fila 🕒 — será enviada assim que a internet voltar.");
+      } else if (res.data && res.data.error) {
+        showToast("Não enviado", res.data.error);
       }
     } finally {
       sendingMsg = false;
@@ -2009,7 +2491,6 @@
   const callFlipBtn = $("[data-call-flip]");
   const callHangupBtn = $("[data-call-hangup]");
 
-  const ICE_CONFIG = { iceServers: [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }] };
   let callPc = null;
   let callStream = null;
   let callTargetId = "";
@@ -2020,7 +2501,15 @@
   let pendingOffer = null;
   let pendingIce = [];
   let callClock = null;
+  let callRingTimeout = null;
   let callStartTs = 0;
+
+  function clearCallRingTimeout() {
+    if (callRingTimeout) {
+      clearTimeout(callRingTimeout);
+      callRingTimeout = null;
+    }
+  }
 
   async function sendCallSig(targetUserId, convId, body) {
     await apiJson("/messenger/api/call/signal", {
@@ -2086,6 +2575,7 @@
   }
 
   function resetCall() {
+    clearCallRingTimeout();
     stopRingtone();
     stopCallClock();
     if (callPc) {
@@ -2115,7 +2605,7 @@
   }
 
   function makePc(targetId, convId) {
-    const pc = new RTCPeerConnection(ICE_CONFIG);
+    const pc = new RTCPeerConnection({ iceServers: state.iceServers });
     pc.onicecandidate = (ev) => {
       if (ev.candidate) sendCallSig(targetId, convId, { type: "ice", callType, candidate: ev.candidate });
     };
@@ -2164,6 +2654,14 @@
       const offer = await callPc.createOffer();
       await callPc.setLocalDescription(offer);
       await sendCallSig(callTargetId, callConvId, { type: "offer", callType, sdp: offer });
+      clearCallRingTimeout();
+      callRingTimeout = setTimeout(() => {
+        if (callPc && !callClock) {
+          if (callTargetId) sendCallSig(callTargetId, callConvId, { type: "hangup", callType });
+          resetCall();
+          showToast("Ligação", "Sem resposta (45s).");
+        }
+      }, 45000);
     } catch {
       resetCall();
       showToast("Permissão necessária", "Libere microfone" + (callType === "video" ? " e câmera" : "") + " para ligar.");
@@ -2226,6 +2724,7 @@
     }
     if (sig.type === "answer" && callPc && sig.sdp) {
       try {
+        clearCallRingTimeout();
         await callPc.setRemoteDescription(new RTCSessionDescription(sig.sdp));
         for (const c of pendingIce) {
           try { await callPc.addIceCandidate(new RTCIceCandidate(c)); } catch {}
@@ -2310,6 +2809,7 @@
 
     es.onopen = async () => {
       if (connBanner) connBanner.hidden = true;
+      flushOfflineQueue();
       if (sseHasConnected) {
         await refreshMe();
         if (state.activeConvId) {

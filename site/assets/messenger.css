@@ -1863,3 +1863,220 @@ body {
     opacity: 0.92;
   }
 }
+
+/* ===== WhatsApp Pro Features (Polls, Pinned Msg, Audio Speed, Status Pro, Offline Queue) ===== */
+.wa-pinned-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.48rem 0.85rem;
+  background: var(--wa-panel);
+  border-bottom: 1px solid var(--wa-border);
+  border-left: 4px solid var(--wa-accent);
+}
+
+.wa-pinned-jump {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  color: var(--wa-text);
+  text-align: left;
+  cursor: pointer;
+  display: grid;
+  gap: 0.1rem;
+  padding: 0;
+}
+
+.wa-pinned-jump strong {
+  font-size: 0.78rem;
+  color: var(--wa-accent);
+}
+
+.wa-pinned-jump span {
+  font-size: 0.82rem;
+  color: var(--wa-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wa-audio-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-bottom: 0.25rem;
+}
+
+.wa-speed-btn {
+  min-width: 40px;
+  min-height: 32px;
+  border-radius: 999px;
+  border: 1px solid var(--wa-border);
+  background: rgba(11, 20, 26, 0.75);
+  color: var(--wa-accent);
+  font: inherit;
+  font-size: 0.76rem;
+  font-weight: 800;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.wa-voice-preview-bar {
+  flex-wrap: wrap;
+}
+
+.wa-voice-preview-audio {
+  flex: 1;
+  min-width: 180px;
+  height: 36px;
+}
+
+.wa-msg-link {
+  color: #7dd3fc;
+  text-decoration: underline;
+  word-break: break-all;
+}
+
+.wa-mention {
+  color: #6ee7b7;
+  font-weight: 700;
+}
+
+.wa-poll-card {
+  display: grid;
+  gap: 0.5rem;
+  min-width: min(260px, 68vw);
+  margin: 0.2rem 0 0.35rem;
+}
+
+.wa-poll-question {
+  font-size: 0.96rem;
+  font-weight: 700;
+}
+
+.wa-poll-opt {
+  width: 100%;
+  text-align: left;
+  background: rgba(11, 20, 26, 0.55);
+  border: 1px solid var(--wa-border);
+  border-radius: 10px;
+  padding: 0.5rem 0.7rem;
+  color: var(--wa-text);
+  cursor: pointer;
+  display: grid;
+  gap: 0.3rem;
+}
+
+.wa-poll-opt.voted {
+  border-color: var(--wa-accent);
+  background: rgba(0, 168, 132, 0.16);
+}
+
+.wa-poll-opt-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.86rem;
+}
+
+.wa-poll-bar {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  accent-color: var(--wa-accent);
+}
+
+.wa-poll-total {
+  font-size: 0.74rem;
+  color: var(--wa-muted);
+}
+
+.wa-msg-row.pending .wa-bubble {
+  opacity: 0.78;
+  border: 1px dashed rgba(255, 255, 255, 0.3);
+}
+
+/* Status Viewer Pro */
+.wa-sv-progress {
+  position: absolute;
+  top: calc(0.65rem + env(safe-area-inset-top, 0px));
+  left: 0.85rem;
+  right: 0.85rem;
+  z-index: 10;
+  display: flex;
+  gap: 0.3rem;
+}
+
+.wa-sv-seg {
+  flex: 1;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.26);
+  overflow: hidden;
+}
+
+.wa-sv-seg-fill {
+  height: 100%;
+  width: 0%;
+  background: #fff;
+}
+
+.wa-sv-seg.done .wa-sv-seg-fill {
+  width: 100%;
+}
+
+.wa-sv-seg.active .wa-sv-seg-fill {
+  animation: wa-sv-fill 5s linear forwards;
+}
+
+@keyframes wa-sv-fill {
+  from { width: 0%; }
+  to { width: 100%; }
+}
+
+.wa-status-viewer-stage {
+  position: relative;
+}
+
+.wa-sv-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 48px;
+  height: 68px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(0, 0, 0, 0.38);
+  color: #fff;
+  font-size: 2rem;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  z-index: 5;
+}
+
+.wa-sv-prev { left: 0.65rem; }
+.wa-sv-next { right: 0.65rem; }
+
+.wa-status-viewer-foot {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.65rem;
+}
+
+.wa-sv-reply-form {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.wa-sv-foot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}

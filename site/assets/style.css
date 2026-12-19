@@ -1197,6 +1197,208 @@ h2 {
   color: #fca5a5;
 }
 
+/* ===== Loja iFood-Style: Stepper, Categorias, Adicionais e Comanda Térmica ===== */
+.store-filter-bar {
+  display: grid;
+  gap: 0.65rem;
+  margin-bottom: 0.85rem;
+}
+
+.store-search-input {
+  width: 100%;
+  padding: 0.72rem 0.95rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+}
+
+.store-cat-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.qty-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 0.22rem;
+}
+
+.qty-step-btn {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 1.25rem;
+  font-weight: 800;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.qty-step-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #041d17;
+}
+
+.qty-step-val {
+  min-width: 28px;
+  text-align: center;
+  font-size: 1rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.addons-box {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  margin: 0.35rem 0;
+}
+
+.addons-title {
+  font-size: 0.76rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+}
+
+.addon-check {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.86rem;
+  cursor: pointer;
+  padding: 0.22rem 0;
+}
+
+.addon-check input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
+
+/* Comanda Térmica 80mm / A4 */
+.ticket-page {
+  background: #f3f4f6;
+  color: #111827;
+  min-height: 100vh;
+  padding: 1.25rem;
+  display: grid;
+  place-items: start center;
+}
+
+.ticket-sheet {
+  width: min(360px, 100%);
+  background: #ffffff;
+  color: #111827;
+  border: 1px solid #d1d5db;
+  border-radius: 10px;
+  padding: 1.2rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.88rem;
+  line-height: 1.45;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.12);
+}
+
+.ticket-actions {
+  display: flex;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.ticket-head {
+  text-align: center;
+}
+
+.ticket-head h1 {
+  margin: 0 0 0.2rem;
+  font-size: 1.15rem;
+  color: #111827;
+}
+
+.ticket-code {
+  font-size: 1.05rem;
+  font-weight: 800;
+}
+
+.ticket-meta,
+.ticket-sub {
+  font-size: 0.78rem;
+  color: #4b5563;
+}
+
+.ticket-badge-line {
+  margin-top: 0.4rem;
+  padding: 0.3rem 0.5rem;
+  border: 1px dashed #111827;
+  border-radius: 4px;
+}
+
+.ticket-sep {
+  border: none;
+  border-top: 1px dashed #9ca3af;
+  margin: 0.75rem 0;
+}
+
+.ticket-sec-title {
+  font-weight: 800;
+  margin-bottom: 0.35rem;
+  letter-spacing: 0.04em;
+}
+
+.ticket-item {
+  margin-bottom: 0.35rem;
+}
+
+.ticket-item-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.ticket-grand-total {
+  margin-top: 0.4rem;
+  padding-top: 0.4rem;
+  border-top: 1px solid #111827;
+  font-size: 1.05rem;
+  font-weight: 800;
+}
+
+.ticket-notes {
+  margin-top: 0.5rem;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  .ticket-page {
+    background: #fff;
+    padding: 0;
+  }
+  .ticket-sheet {
+    width: 100%;
+    border: none;
+    box-shadow: none;
+    padding: 0;
+  }
+}
+
 .payment-option:has(input:checked) {
   border-color: var(--accent);
   background: rgba(16, 185, 129, 0.08);

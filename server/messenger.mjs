@@ -9,9 +9,11 @@
  * - Zero dependências externas; persistência local + Upstash Redis REST
  */
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { sanitizePushSubscription, sendWebPush, isValidVapidKeys } from "./webpush.mjs";
+import { createRateLimiter, getClientIp } from "./rate-limit.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_MESSENGER_FILE = path.join(__dirname, ".messenger-state.json");
@@ -142,7 +144,21 @@ function decodeValidatedAudio(dataUrl) {
   const isMp4 = buf.length >= 12 && buf.subarray(4, 8).toString("ascii") === "ftyp";
   const isMp3 = buf.subarray(0, 3).toString("ascii") === "ID3" || (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0);
   if (!isWebm && !isOgg && !isWav && !isMp4 && !isMp3) return null;
-  return { contentType: sub === "x-m4a" ? "audio/mp4" : `audio/${sub}`, buffer: buf };
+  return { contentType: sub === "x-m4a" ? "audio/mp4" : `audio/${sub}`, buffer: buf, dataUrl: raw };
+}
+
+function buildIceServers() {
+  const servers = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
+  const turnUrl = String(process.env.TURN_URL || "").trim();
+  if (turnUrl) {
+    const turnEntry = { urls: turnUrl.split(",").map((s) => s.trim()).filter(Boolean) };
+    const u = String(process.env.TURN_USERNAME || "").trim();
+    const p = String(process.env.TURN_CREDENTIAL || "").trim();
+    if (u) turnEntry.username = u;
+    if (p) turnEntry.credential = p;
+    servers.push(turnEntry);
+  }
+  return servers;
 }
 
 function colorIndexForId(id) {
@@ -377,11 +393,26 @@ function renderMessengerHtml(inviteCode = "") {
                 <button class="wa-btn wa-btn-sm" type="button" data-copy-handle>Copiar</button>
               </div>
             </div>
+            <label class="wa-check-line">
+              <input type="checkbox" name="hideLastSeen" value="1" data-prof-hide-lastseen>
+              <span>Ocultar "online" e "visto por último"</span>
+            </label>
+            <label class="wa-check-line">
+              <input type="checkbox" name="disableReadReceipts" value="1" data-prof-disable-receipts>
+              <span>Desativar confirmação de leitura azul (✓✓)</span>
+            </label>
             <label class="wa-check-line" data-prof-remove-wrap hidden>
               <input type="checkbox" name="removePhoto" value="1" data-prof-remove-check>
               <span>Remover foto de perfil atual</span>
             </label>
             <button class="wa-btn wa-btn-primary wa-btn-full" type="submit">Salvar alterações do perfil</button>
+          </form>
+
+          <form class="wa-profile-card wa-form" data-password-form>
+            <strong>🔒 Trocar minha senha</strong>
+            <input name="currentPassword" type="password" minlength="4" maxlength="64" autocomplete="current-password" placeholder="Senha atual" required>
+            <input name="newPassword" type="password" minlength="4" maxlength="64" autocomplete="new-password" placeholder="Nova senha (mín. 4 caracteres)" required>
+            <button class="wa-btn wa-btn-sm wa-btn-full" type="submit">Atualizar senha</button>
           </form>
 
           <div class="wa-profile-card">
@@ -436,6 +467,14 @@ function renderMessengerHtml(inviteCode = "") {
           <button class="wa-icon-btn" type="button" data-toggle-msg-search>×</button>
         </div>
 
+        <div class="wa-pinned-banner" data-pinned-banner hidden>
+          <button class="wa-pinned-jump" type="button" data-pinned-jump>
+            <strong data-pinned-author>📌 Mensagem fixada</strong>
+            <span data-pinned-preview></span>
+          </button>
+          <button class="wa-icon-btn" type="button" data-unpin-msg title="Desafixar mensagem">×</button>
+        </div>
+
         <div class="wa-messages-wrap">
           <div class="wa-messages-area" data-messages-area></div>
           <button class="wa-scroll-down" type="button" data-scroll-bottom hidden title="Ir para o final">↓</button>
@@ -487,12 +526,22 @@ function renderMessengerHtml(inviteCode = "") {
           <span data-voice-label>🔴 Gravando áudio... 00:00</span>
           <div class="wa-row-gap">
             <button class="wa-btn wa-btn-sm" type="button" data-voice-cancel>Cancelar</button>
-            <button class="wa-btn wa-btn-sm wa-btn-primary" type="button" data-voice-send>Enviar áudio</button>
+            <button class="wa-btn wa-btn-sm wa-btn-primary" type="button" data-voice-preview-stop>Ouvir antes</button>
+            <button class="wa-btn wa-btn-sm wa-btn-primary" type="button" data-voice-send>Enviar</button>
+          </div>
+        </div>
+
+        <div class="wa-attach-bar wa-voice-preview-bar" data-voice-preview-bar hidden>
+          <audio class="wa-voice-preview-audio" controls data-voice-preview-audio></audio>
+          <div class="wa-row-gap">
+            <button class="wa-btn wa-btn-sm wa-btn-danger" type="button" data-voice-preview-discard>Descartar</button>
+            <button class="wa-btn wa-btn-sm wa-btn-primary" type="button" data-voice-preview-send>Enviar áudio</button>
           </div>
         </div>
 
         <form class="wa-composer" data-composer-form>
           <button class="wa-icon-btn" type="button" data-toggle-emoji title="Emojis">😊</button>
+          <button class="wa-icon-btn" type="button" data-open-poll title="Criar enquete">📊</button>
           <label class="wa-icon-btn" title="Escolher foto da galeria">
             🖼️
             <input type="file" accept="image/jpeg,image/png,image/webp" data-msg-photo-file hidden>
@@ -597,8 +646,42 @@ function renderMessengerHtml(inviteCode = "") {
     </div>
   </div>
 
+  <!-- Modal: Criar Enquete -->
+  <div class="wa-modal-backdrop" data-poll-modal hidden>
+    <div class="wa-modal-card">
+      <header class="wa-modal-head">
+        <h3>📊 Criar Enquete</h3>
+        <button class="wa-btn wa-btn-close-pill" type="button" data-close-modal="poll">✕ Fechar</button>
+      </header>
+      <form class="wa-form" data-poll-form>
+        <div class="wa-field">
+          <label for="poll_q">Pergunta da enquete</label>
+          <input id="poll_q" name="question" type="text" maxlength="160" placeholder="Ex.: Qual horário fica melhor?" required>
+        </div>
+        <div class="wa-field">
+          <label for="poll_o1">Opção 1</label>
+          <input id="poll_o1" name="opt" type="text" maxlength="80" placeholder="Opção 1" required>
+        </div>
+        <div class="wa-field">
+          <label for="poll_o2">Opção 2</label>
+          <input id="poll_o2" name="opt" type="text" maxlength="80" placeholder="Opção 2" required>
+        </div>
+        <div class="wa-field">
+          <label for="poll_o3">Opção 3 (opcional)</label>
+          <input id="poll_o3" name="opt" type="text" maxlength="80" placeholder="Opção 3">
+        </div>
+        <div class="wa-field">
+          <label for="poll_o4">Opção 4 (opcional)</label>
+          <input id="poll_o4" name="opt" type="text" maxlength="80" placeholder="Opção 4">
+        </div>
+        <button class="wa-btn wa-btn-primary wa-btn-full" type="submit">Publicar Enquete</button>
+      </form>
+    </div>
+  </div>
+
   <!-- Visualizador de Status 24h em Tela Cheia -->
   <div class="wa-status-viewer" data-status-viewer hidden>
+    <div class="wa-sv-progress" data-sv-progress></div>
     <div class="wa-status-viewer-head">
       <div class="wa-status-viewer-author">
         <span class="wa-avatar-circle" data-sv-avatar><span>U</span></span>
@@ -607,15 +690,26 @@ function renderMessengerHtml(inviteCode = "") {
           <span class="wa-muted-xs" data-sv-time>Agora</span>
         </div>
       </div>
-      <button class="wa-btn wa-btn-close-pill" type="button" data-sv-close>✕ Fechar</button>
+      <div class="wa-row-gap">
+        <button class="wa-btn wa-btn-danger wa-btn-sm" type="button" data-sv-delete hidden>🗑️ Apagar</button>
+        <button class="wa-btn wa-btn-close-pill" type="button" data-sv-close>✕ Fechar</button>
+      </div>
     </div>
     <div class="wa-status-viewer-stage" data-sv-stage>
+      <button class="wa-sv-nav wa-sv-prev" type="button" data-sv-prev aria-label="Anterior">‹</button>
       <img class="wa-sv-img" data-sv-img src="" alt="" hidden>
       <p class="wa-sv-text" data-sv-text></p>
+      <button class="wa-sv-nav wa-sv-next" type="button" data-sv-next aria-label="Próximo">›</button>
     </div>
     <div class="wa-status-viewer-foot">
-      <span class="wa-sv-views-pill" data-sv-views>👁 0 visualizações</span>
-      <button class="wa-btn wa-btn-primary wa-btn-lg" type="button" data-sv-close>✕ Fechar Status</button>
+      <form class="wa-sv-reply-form" data-sv-reply-form hidden>
+        <input class="wa-composer-input" type="text" maxlength="300" placeholder="Responder este status no privado..." data-sv-reply-input required>
+        <button class="wa-btn wa-btn-primary wa-btn-sm" type="submit">Enviar</button>
+      </form>
+      <div class="wa-sv-foot-row">
+        <span class="wa-sv-views-pill" data-sv-views>👁 0 visualizações</span>
+        <button class="wa-btn wa-btn-primary wa-btn-lg" type="button" data-sv-close>✕ Fechar Status</button>
+      </div>
     </div>
   </div>
 
@@ -699,22 +793,59 @@ export function createMessengerModule(options = {}) {
   const conversations = new Map(); // convId -> conv
   const convIdByInvite = new Map(); // inviteCode -> convId
   const statuses = new Map(); // statusId -> status
-  const mediaCache = new Map(); // mediaKey -> { contentType, buffer }
+  const mediaCache = new Map(); // mediaKey -> { contentType, buffer, dataUrl }
+  const syncedCloudMedia = new Set(); // mediaKeys já salvos em chaves individuais no Redis
   const userSseClients = new Map(); // userId -> Set<res>
   const pendingCalls = new Map(); // targetUserId -> callPayload
+  const loginLimiter = createRateLimiter({ maxAttempts: 10, windowMs: 15 * 60 * 1000, blockMs: 10 * 60 * 1000 });
+  const registerLimiter = createRateLimiter({ maxAttempts: 12, windowMs: 15 * 60 * 1000, blockMs: 10 * 60 * 1000 });
+  const iceServers = buildIceServers();
   let callHistory = []; // últimos 120 registros de chamadas
+  let persistTimer = null;
 
-  function persistState() {
+  function saveMediaBlob(mediaKey, decoded) {
+    if (!mediaKey || !decoded) return;
+    mediaCache.set(mediaKey, decoded);
+    if (cloudStore && cloudStore.enabled && decoded.dataUrl) {
+      syncedCloudMedia.add(mediaKey);
+      cloudStore.setJson(`messenger:m:${mediaKey}`, { d: decoded.dataUrl }).catch(() => {});
+    }
+  }
+
+  async function ensureMediaLoaded(mediaKey, kind = "image") {
+    if (mediaCache.has(mediaKey)) return mediaCache.get(mediaKey);
+    if (cloudStore && cloudStore.enabled) {
+      try {
+        const rec = await cloudStore.getJson(`messenger:m:${mediaKey}`);
+        if (rec && typeof rec.d === "string") {
+          const dec = kind === "audio" ? decodeValidatedAudio(rec.d) : decodeValidatedImage(rec.d);
+          if (dec) {
+            mediaCache.set(mediaKey, dec);
+            syncedCloudMedia.add(mediaKey);
+            return dec;
+          }
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  function buildStateSnapshot(includeHeavyMedia = true) {
     const now = Date.now();
-    const state = {
+    return {
       users: [...users.values()].map((u) => ({
         id: u.id,
         email: u.email || "",
         handle: u.handle,
         name: u.name,
         bio: u.bio,
-        photoData: u.photoData || "",
+        photoData: includeHeavyMedia ? u.photoData || "" : "",
+        hasPhoto: Boolean(u.hasPhoto),
+        lastPhotoAt: u.lastPhotoAt || 1,
         passHash: u.passHash,
+        hideLastSeen: Boolean(u.hideLastSeen),
+        disableReadReceipts: Boolean(u.disableReadReceipts),
+        blockedIds: Array.isArray(u.blockedIds) ? u.blockedIds.slice(-200) : [],
         pinnedConvs: u.pinnedConvs || [],
         mutedConvs: u.mutedConvs || [],
         starredMsgs: (u.starredMsgs || []).slice(-100),
@@ -726,13 +857,20 @@ export function createMessengerModule(options = {}) {
       callHistory: callHistory.slice(-120),
       conversations: [...conversations.values()].map((c) => {
         const recentMsgs = (c.messages || []).slice(-MAX_MSGS_PER_CONV);
-        // Preserva fotos (até as 25 mais recentes por conversa) para sobreviver a reinícios
         let keptPhotos = 0;
-        const revKept = new Set();
-        for (let i = recentMsgs.length - 1; i >= 0 && keptPhotos < 25; i--) {
-          if (recentMsgs[i].imageData && !recentMsgs[i].deleted) {
-            revKept.add(recentMsgs[i].id);
-            keptPhotos++;
+        let keptAudios = 0;
+        const revKeptImg = new Set();
+        const revKeptAud = new Set();
+        if (includeHeavyMedia) {
+          for (let i = recentMsgs.length - 1; i >= 0; i--) {
+            if (keptPhotos < 25 && recentMsgs[i].imageData && !recentMsgs[i].deleted) {
+              revKeptImg.add(recentMsgs[i].id);
+              keptPhotos++;
+            }
+            if (keptAudios < 15 && recentMsgs[i].audioData && !recentMsgs[i].deleted) {
+              revKeptAud.add(recentMsgs[i].id);
+              keptAudios++;
+            }
           }
         }
         return {
@@ -740,7 +878,10 @@ export function createMessengerModule(options = {}) {
           type: c.type,
           name: c.name || "",
           description: c.description || "",
-          photoData: c.photoData || "",
+          photoData: includeHeavyMedia ? c.photoData || "" : "",
+          hasPhoto: Boolean(c.hasPhoto),
+          lastPhotoAt: c.lastPhotoAt || 1,
+          pinnedMessageId: c.pinnedMessageId || "",
           inviteCode: c.inviteCode || "",
           adminIds: c.adminIds || [],
           memberIds: c.memberIds || [],
@@ -753,12 +894,14 @@ export function createMessengerModule(options = {}) {
             deleted: Boolean(m.deleted),
             edited: Boolean(m.edited),
             forwarded: Boolean(m.forwarded),
+            poll: m.poll || null,
             replyTo: m.replyTo || null,
             reactions: m.reactions || {},
             seenBy: m.seenBy || [],
             imageId: m.imageId || "",
-            imageData: revKept.has(m.id) ? m.imageData || "" : "",
+            imageData: revKeptImg.has(m.id) ? m.imageData || "" : "",
             audioId: m.audioId || "",
+            audioData: revKeptAud.has(m.id) ? m.audioData || "" : "",
             createdAt: m.createdAt || now,
             timeUtc: m.timeUtc || "",
           })),
@@ -771,17 +914,40 @@ export function createMessengerModule(options = {}) {
           userId: s.userId,
           text: s.text || "",
           bg: s.bg || "emerald",
-          imageData: s.imageData || "",
+          imageData: includeHeavyMedia ? s.imageData || "" : "",
+          hasImage: Boolean(s.hasImage),
           viewedBy: s.viewedBy || [],
           createdAt: s.createdAt,
           expiresAt: s.expiresAt,
         })),
     };
-    if (cloudStore) {
-      cloudStore.saveLocalJson(messengerPath, state);
-      if (cloudStore.enabled) {
-        cloudStore.setJson("messenger", state).catch(() => {});
-      }
+  }
+
+  function flushPersistSync() {
+    if (persistTimer) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    if (!cloudStore) return;
+    cloudStore.saveLocalJson(messengerPath, buildStateSnapshot(true));
+    if (cloudStore.enabled) {
+      // Salva metadados enxutos na chave principal (nunca estoura limite de 1MB do Upstash!)
+      cloudStore.setJson("messenger", buildStateSnapshot(false)).catch(() => {});
+    }
+  }
+
+  function persistState() {
+    if (!cloudStore) return;
+    if (cloudStore.enabled) {
+      // Salva metadados enxutos na chave principal (nunca estoura limite de 1MB do Upstash!)
+      cloudStore.setJson("messenger", buildStateSnapshot(false)).catch(() => {});
+    }
+    try {
+      const dir = path.dirname(messengerPath);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(messengerPath, JSON.stringify(buildStateSnapshot(true)) + "\n", { encoding: "utf8", mode: 0o600 });
+    } catch {
+      // Ambiente somente leitura
     }
   }
 
@@ -803,8 +969,12 @@ export function createMessengerModule(options = {}) {
           name: raw.name || raw.handle,
           bio: raw.bio || "Disponível no Natal Chat",
           photoData: decoded ? raw.photoData : "",
-          hasPhoto: Boolean(decoded),
+          hasPhoto: Boolean(decoded || raw.hasPhoto),
+          lastPhotoAt: Number(raw.lastPhotoAt || 1),
           passHash: raw.passHash,
+          hideLastSeen: Boolean(raw.hideLastSeen),
+          disableReadReceipts: Boolean(raw.disableReadReceipts),
+          blockedIds: Array.isArray(raw.blockedIds) ? raw.blockedIds : [],
           pinnedConvs: Array.isArray(raw.pinnedConvs) ? raw.pinnedConvs : [],
           mutedConvs: Array.isArray(raw.mutedConvs) ? raw.mutedConvs : [],
           starredMsgs: Array.isArray(raw.starredMsgs) ? raw.starredMsgs : [],
@@ -834,6 +1004,10 @@ export function createMessengerModule(options = {}) {
             const imgDec = decodeValidatedImage(m.imageData);
             if (imgDec) mediaCache.set(`msg:${raw.id}:${m.imageId}`, imgDec);
           }
+          if (m && m.audioId && m.audioData && !m.deleted) {
+            const audDec = decodeValidatedAudio(m.audioData);
+            if (audDec) mediaCache.set(`msg:${raw.id}:${m.audioId}`, audDec);
+          }
           return m;
         });
         conversations.set(raw.id, {
@@ -842,7 +1016,9 @@ export function createMessengerModule(options = {}) {
           name: raw.name || "",
           description: raw.description || "",
           photoData: decoded ? raw.photoData : "",
-          hasPhoto: Boolean(decoded),
+          hasPhoto: Boolean(decoded || raw.hasPhoto),
+          lastPhotoAt: Number(raw.lastPhotoAt || 1),
+          pinnedMessageId: raw.pinnedMessageId || "",
           inviteCode: raw.inviteCode || "",
           adminIds: Array.isArray(raw.adminIds) ? raw.adminIds : [],
           memberIds: Array.isArray(raw.memberIds) ? raw.memberIds : [],
@@ -864,7 +1040,7 @@ export function createMessengerModule(options = {}) {
           text: raw.text || "",
           bg: raw.bg || "emerald",
           imageData: decoded ? raw.imageData : "",
-          hasImage: Boolean(decoded),
+          hasImage: Boolean(decoded || raw.hasImage),
           viewedBy: Array.isArray(raw.viewedBy) ? raw.viewedBy : [],
           createdAt: Number(raw.createdAt || now),
           expiresAt: Number(raw.expiresAt),
@@ -897,14 +1073,16 @@ export function createMessengerModule(options = {}) {
 
   function formatPublicUser(u) {
     if (!u) return null;
+    const hidePresence = Boolean(u.hideLastSeen);
     return {
       id: u.id,
       handle: u.handle,
       name: u.name,
       bio: u.bio || "Disponível no Natal Chat",
       avatarUrl: u.hasPhoto ? `/messenger/img/user/${u.id}?v=${u.lastPhotoAt || 1}` : "",
-      online: isUserOnline(u.id),
-      lastSeenAt: u.lastSeenAt || 0,
+      online: hidePresence ? false : isUserOnline(u.id),
+      lastSeenAt: hidePresence ? 0 : u.lastSeenAt || 0,
+      hideLastSeen: hidePresence,
       colorIdx: colorIndexForId(u.id),
     };
   }
@@ -915,7 +1093,19 @@ export function createMessengerModule(options = {}) {
     return {
       ...pub,
       email: u.email || "",
+      hideLastSeen: Boolean(u.hideLastSeen),
+      disableReadReceipts: Boolean(u.disableReadReceipts),
+      blockedIds: Array.isArray(u.blockedIds) ? u.blockedIds : [],
     };
+  }
+
+  function isBlockedBetween(uidA, uidB) {
+    const a = users.get(uidA);
+    const b = users.get(uidB);
+    return Boolean(
+      (a && Array.isArray(a.blockedIds) && a.blockedIds.includes(uidB)) ||
+        (b && Array.isArray(b.blockedIds) && b.blockedIds.includes(uidA))
+    );
   }
 
   function sendUserSse(userId, eventName, dataObj) {
@@ -975,9 +1165,23 @@ export function createMessengerModule(options = {}) {
     let lastPreview = "Conversa iniciada";
     if (lastMsg) {
       if (lastMsg.deleted) lastPreview = "🚫 Mensagem apagada";
+      else if (lastMsg.poll) lastPreview = `📊 Enquete: ${String(lastMsg.poll.question || "").slice(0, 50)}`;
       else if (lastMsg.text) lastPreview = lastMsg.text.slice(0, 60);
       else if (lastMsg.audioId) lastPreview = "🎤 Mensagem de áudio";
       else if (lastMsg.imageId) lastPreview = "📷 Foto";
+    }
+
+    let pinnedMessage = null;
+    if (conv.pinnedMessageId) {
+      const pm = conv.messages.find((m) => m.id === conv.pinnedMessageId && !m.deleted);
+      if (pm) {
+        const pmSender = users.get(pm.senderId);
+        pinnedMessage = {
+          id: pm.id,
+          senderName: pmSender ? pmSender.name : "Mensagem",
+          preview: (pm.poll ? `📊 ${pm.poll.question}` : pm.text || (pm.audioId ? "🎤 Áudio" : "📷 Foto")).slice(0, 80),
+        };
+      }
     }
 
     if (conv.type === "group") {
@@ -993,6 +1197,7 @@ export function createMessengerModule(options = {}) {
         members: conv.memberIds.map((id) => formatPublicUser(users.get(id))).filter(Boolean),
         pinned,
         muted,
+        pinnedMessage,
         unread,
         online: conv.memberIds.some((id) => id !== viewerId && isUserOnline(id)),
         lastPreview,
@@ -1015,6 +1220,8 @@ export function createMessengerModule(options = {}) {
       avatarUrl: peer ? peer.avatarUrl : "",
       pinned,
       muted,
+      pinnedMessage,
+      blockedByMe: Boolean(me && Array.isArray(me.blockedIds) && me.blockedIds.includes(peerId)),
       unread,
       online: Boolean(peer && peer.online),
       lastSeenAt: peer ? peer.lastSeenAt : 0,
@@ -1033,6 +1240,19 @@ export function createMessengerModule(options = {}) {
       const otherMembers = conv.memberIds.filter((id) => id !== m.senderId);
       const seenCount = (m.seenBy || []).filter((id) => id !== m.senderId).length;
       const seenByAll = otherMembers.length > 0 && seenCount >= otherMembers.length;
+      const pollFormatted =
+        !m.deleted && m.poll
+          ? {
+              question: m.poll.question,
+              totalVotes: (m.poll.options || []).reduce((acc, o) => acc + (o.votes || []).length, 0),
+              options: (m.poll.options || []).map((o) => ({
+                id: o.id,
+                text: o.text,
+                votesCount: (o.votes || []).length,
+                votedByMe: (o.votes || []).includes(viewerId),
+              })),
+            }
+          : null;
       return {
         id: m.id,
         senderId: m.senderId,
@@ -1045,11 +1265,13 @@ export function createMessengerModule(options = {}) {
         edited: Boolean(m.edited),
         forwarded: Boolean(m.forwarded),
         starred: starSet.has(`${conv.id}:${m.id}`),
+        pinned: conv.pinnedMessageId === m.id,
+        poll: pollFormatted,
         replyTo: m.replyTo || null,
         reactions: m.reactions || {},
         seen: seenByAll || seenCount > 0,
-        imageUrl: !m.deleted && m.imageId && mediaCache.has(`msg:${conv.id}:${m.imageId}`) ? `/messenger/media/${conv.id}/${m.imageId}` : "",
-        audioUrl: !m.deleted && m.audioId && mediaCache.has(`msg:${conv.id}:${m.audioId}`) ? `/messenger/media/${conv.id}/${m.audioId}` : "",
+        imageUrl: !m.deleted && m.imageId && (mediaCache.has(`msg:${conv.id}:${m.imageId}`) || (cloudStore && cloudStore.enabled)) ? `/messenger/media/${conv.id}/${m.imageId}` : "",
+        audioUrl: !m.deleted && m.audioId && (mediaCache.has(`msg:${conv.id}:${m.audioId}`) || (cloudStore && cloudStore.enabled)) ? `/messenger/media/${conv.id}/${m.audioId}` : "",
         timeUtc: m.timeUtc || "",
         createdAt: m.createdAt || 0,
       };
@@ -1101,6 +1323,8 @@ export function createMessengerModule(options = {}) {
   }
 
   function markConvSeen(conv, viewerId) {
+    const viewer = users.get(viewerId);
+    if (viewer && viewer.disableReadReceipts) return;
     let changed = false;
     for (const m of conv.messages) {
       if (m.senderId !== "system" && m.senderId !== viewerId) {
@@ -1212,6 +1436,7 @@ export function createMessengerModule(options = {}) {
   if (typeof ssePingTimer.unref === "function") ssePingTimer.unref();
 
   function shutdown() {
+    flushPersistSync();
     clearInterval(ssePingTimer);
     for (const [, set] of userSseClients.entries()) {
       for (const res of [...set]) {
@@ -1239,10 +1464,10 @@ export function createMessengerModule(options = {}) {
       return true;
     }
 
-    // Servir fotos de perfil / grupo / status / mídias em RAM
+    // Servir fotos de perfil / grupo / status / mídias (com fallback sob demanda do Redis)
     const userImgMatch = /^\/messenger\/img\/user\/([A-Za-z0-9_-]{4,32})$/.exec(pathname);
     if (userImgMatch && (method === "GET" || method === "HEAD")) {
-      const obj = mediaCache.get(`user:${userImgMatch[1]}`);
+      const obj = await ensureMediaLoaded(`user:${userImgMatch[1]}`, "image");
       if (!obj) {
         res.writeHead(404, respHeaders);
         res.end();
@@ -1255,7 +1480,7 @@ export function createMessengerModule(options = {}) {
 
     const grpImgMatch = /^\/messenger\/img\/group\/([A-Za-z0-9_-]{4,32})$/.exec(pathname);
     if (grpImgMatch && (method === "GET" || method === "HEAD")) {
-      const obj = mediaCache.get(`group:${grpImgMatch[1]}`);
+      const obj = await ensureMediaLoaded(`group:${grpImgMatch[1]}`, "image");
       if (!obj) {
         res.writeHead(404, respHeaders);
         res.end();
@@ -1268,7 +1493,7 @@ export function createMessengerModule(options = {}) {
 
     const stImgMatch = /^\/messenger\/img\/status\/([A-Za-z0-9_-]{4,32})$/.exec(pathname);
     if (stImgMatch && (method === "GET" || method === "HEAD")) {
-      const obj = mediaCache.get(`status:${stImgMatch[1]}`);
+      const obj = await ensureMediaLoaded(`status:${stImgMatch[1]}`, "image");
       if (!obj) {
         res.writeHead(404, respHeaders);
         res.end();
@@ -1288,7 +1513,10 @@ export function createMessengerModule(options = {}) {
         res.end();
         return true;
       }
-      const obj = mediaCache.get(`msg:${conv.id}:${mediaMatch[2]}`);
+      const mediaKey = `msg:${conv.id}:${mediaMatch[2]}`;
+      const refMsg = conv.messages.find((m) => m.audioId === mediaMatch[2] || m.imageId === mediaMatch[2]);
+      const kind = refMsg && refMsg.audioId === mediaMatch[2] ? "audio" : "image";
+      const obj = await ensureMediaLoaded(mediaKey, kind);
       if (!obj) {
         res.writeHead(404, respHeaders);
         res.end();
@@ -1304,8 +1532,14 @@ export function createMessengerModule(options = {}) {
       return true;
     }
 
-    // Auth API: Cadastro (por e-mail, com @usuario automático ou personalizado)
+    // Auth API: Cadastro (por e-mail, com @usuario automático ou personalizado + rate limit)
     if (pathname === "/messenger/api/register" && method === "POST") {
+      const ip = getClientIp(req);
+      const rl = registerLimiter.check(ip);
+      if (!rl.allowed) {
+        sendJson(res, 429, { ok: false, error: `Muitas tentativas de cadastro. Aguarde ${Math.ceil(rl.retryAfterSec / 60)} min.` }, respHeaders);
+        return true;
+      }
       let body;
       try {
         body = await readJsonBody(req);
@@ -1348,7 +1582,7 @@ export function createMessengerModule(options = {}) {
 
       const id = `u_${crypto.randomBytes(6).toString("hex")}`;
       const decodedPhoto = body.photoData ? decodeValidatedImage(body.photoData) : null;
-      if (decodedPhoto) mediaCache.set(`user:${id}`, decodedPhoto);
+      if (decodedPhoto) saveMediaBlob(`user:${id}`, decodedPhoto);
 
       const user = {
         id,
@@ -1360,6 +1594,9 @@ export function createMessengerModule(options = {}) {
         hasPhoto: Boolean(decodedPhoto),
         lastPhotoAt: Date.now(),
         passHash: hashPassword(password),
+        hideLastSeen: false,
+        disableReadReceipts: false,
+        blockedIds: [],
         pinnedConvs: [],
         mutedConvs: [],
         starredMsgs: [],
@@ -1370,6 +1607,7 @@ export function createMessengerModule(options = {}) {
       users.set(id, user);
       userIdByHandle.set(handle, id);
       userIdByEmail.set(email, id);
+      registerLimiter.recordFailure(ip);
 
       const sid = crypto.randomBytes(24).toString("base64url");
       sessions.set(sid, id);
@@ -1381,8 +1619,14 @@ export function createMessengerModule(options = {}) {
       return true;
     }
 
-    // Auth API: Login (por e-mail, mantendo compatibilidade com @usuario antigo)
+    // Auth API: Login (por e-mail, mantendo compatibilidade com @usuario antigo + rate limit)
     if (pathname === "/messenger/api/login" && method === "POST") {
+      const ip = getClientIp(req);
+      const rl = loginLimiter.check(ip);
+      if (!rl.allowed) {
+        sendJson(res, 429, { ok: false, error: `Muitas tentativas incorretas. Aguarde ${Math.ceil(rl.retryAfterSec / 60)} min.` }, respHeaders);
+        return true;
+      }
       let body;
       try {
         body = await readJsonBody(req, 8192);
@@ -1399,9 +1643,11 @@ export function createMessengerModule(options = {}) {
       }
       const user = uid ? users.get(uid) : null;
       if (!user || !verifyPassword(password, user.passHash)) {
+        loginLimiter.recordFailure(ip);
         sendJson(res, 401, { ok: false, error: "E-mail ou senha incorretos." }, respHeaders);
         return true;
       }
+      loginLimiter.reset(ip);
       user.lastSeenAt = Date.now();
       const sid = crypto.randomBytes(24).toString("base64url");
       sessions.set(sid, user.id);
@@ -1491,6 +1737,7 @@ export function createMessengerModule(options = {}) {
           ok: true,
           me: formatSelfUser(me),
           sessionToken: activeSid,
+          iceServers,
           vapidPublicKey: vapid ? vapid.publicKey : "",
           pushActive: (me.pushSubs || []).length > 0,
           conversations: myConvs,
@@ -1534,6 +1781,8 @@ export function createMessengerModule(options = {}) {
       }
       if (nextName.length >= 2) me.name = nextName;
       me.bio = nextBio || "Disponível no Natal Chat";
+      if (typeof body.hideLastSeen === "boolean") me.hideLastSeen = body.hideLastSeen;
+      if (typeof body.disableReadReceipts === "boolean") me.disableReadReceipts = body.disableReadReceipts;
       if (body.removePhoto) {
         me.photoData = "";
         me.hasPhoto = false;
@@ -1544,13 +1793,61 @@ export function createMessengerModule(options = {}) {
         if (decoded) {
           me.photoData = decoded.dataUrl;
           me.hasPhoto = true;
-          mediaCache.set(`user:${me.id}`, decoded);
+          saveMediaBlob(`user:${me.id}`, decoded);
           me.lastPhotoAt = Date.now();
         }
       }
       persistState();
       broadcastToAllOnline("profile_update", { user: formatPublicUser(me) });
-      sendJson(res, 200, { ok: true, me: formatPublicUser(me) }, respHeaders);
+      sendJson(res, 200, { ok: true, me: formatSelfUser(me) }, respHeaders);
+      return true;
+    }
+
+    // Trocar senha do próprio usuário: POST /messenger/api/password
+    if (pathname === "/messenger/api/password" && method === "POST") {
+      let body;
+      try {
+        body = await readJsonBody(req, 4096);
+      } catch {
+        sendJson(res, 400, { ok: false, error: "Dados inválidos." }, respHeaders);
+        return true;
+      }
+      const cur = String(body.currentPassword || "");
+      const next = String(body.newPassword || "");
+      if (!verifyPassword(cur, me.passHash)) {
+        sendJson(res, 403, { ok: false, error: "Senha atual incorreta." }, respHeaders);
+        return true;
+      }
+      if (next.length < 4 || next.length > 64) {
+        sendJson(res, 400, { ok: false, error: "A nova senha deve ter entre 4 e 64 caracteres." }, respHeaders);
+        return true;
+      }
+      me.passHash = hashPassword(next);
+      persistState();
+      sendJson(res, 200, { ok: true }, respHeaders);
+      return true;
+    }
+
+    // Bloquear / Desbloquear contato: POST /messenger/api/block
+    if (pathname === "/messenger/api/block" && method === "POST") {
+      let body;
+      try {
+        body = await readJsonBody(req, 4096);
+      } catch {
+        sendJson(res, 400, { ok: false }, respHeaders);
+        return true;
+      }
+      const targetId = String(body.targetUserId || "").trim();
+      if (!targetId || targetId === me.id || !users.has(targetId)) {
+        sendJson(res, 404, { ok: false, error: "Contato inválido." }, respHeaders);
+        return true;
+      }
+      const set = new Set(me.blockedIds || []);
+      if (set.has(targetId)) set.delete(targetId);
+      else set.add(targetId);
+      me.blockedIds = [...set];
+      persistState();
+      sendJson(res, 200, { ok: true, blocked: set.has(targetId), blockedIds: me.blockedIds }, respHeaders);
       return true;
     }
 
@@ -1644,7 +1941,7 @@ export function createMessengerModule(options = {}) {
       const id = `grp_${crypto.randomBytes(6).toString("hex")}`;
       const inviteCode = crypto.randomBytes(5).toString("hex");
       const decodedPhoto = body.photoData ? decodeValidatedImage(body.photoData) : null;
-      if (decodedPhoto) mediaCache.set(`group:${id}`, decodedPhoto);
+      if (decodedPhoto) saveMediaBlob(`group:${id}`, decodedPhoto);
       const now = Date.now();
       const conv = {
         id,
@@ -1741,7 +2038,7 @@ export function createMessengerModule(options = {}) {
           if (decoded) {
             conv.photoData = decoded.dataUrl;
             conv.hasPhoto = true;
-            mediaCache.set(`group:${conv.id}`, decoded);
+            saveMediaBlob(`group:${conv.id}`, decoded);
             conv.lastPhotoAt = Date.now();
           }
         }
@@ -1847,8 +2144,8 @@ export function createMessengerModule(options = {}) {
       }
     }
 
-    // Conversa: mensagens, enviar, editar, apagar, reagir, fixar, silenciar, limpar, favoritar, encaminhar, digitando
-    const convApiMatch = /^\/messenger\/api\/conversations\/([A-Za-z0-9_-]{4,32})\/(messages|edit|delete|react|pin|mute|clear|star|forward|typing)$/.exec(pathname);
+    // Conversa: mensagens, editar, apagar, reagir, fixar, silenciar, limpar, favoritar, encaminhar, fixar-msg, enquete, votar, digitando
+    const convApiMatch = /^\/messenger\/api\/conversations\/([A-Za-z0-9_-]{4,32})\/(messages|edit|delete|react|pin|mute|clear|star|forward|pin-message|poll|vote|typing)$/.exec(pathname);
     if (convApiMatch) {
       const conv = conversations.get(convApiMatch[1]);
       const op = convApiMatch[2];
@@ -1873,6 +2170,13 @@ export function createMessengerModule(options = {}) {
       }
 
       if (op === "messages" && method === "POST") {
+        if (conv.type === "dm") {
+          const peerId = conv.memberIds.find((id) => id !== me.id);
+          if (peerId && isBlockedBetween(me.id, peerId)) {
+            sendJson(res, 403, { ok: false, error: "Não é possível enviar mensagens nesta conversa (contato bloqueado)." }, respHeaders);
+            return true;
+          }
+        }
         let body;
         try {
           body = await readJsonBody(req);
@@ -1884,19 +2188,21 @@ export function createMessengerModule(options = {}) {
         let imageId = "";
         let imageData = "";
         let audioId = "";
+        let audioData = "";
         if (body.imageData) {
           const dec = decodeValidatedImage(body.imageData);
           if (dec) {
             imageId = crypto.randomBytes(8).toString("hex");
             imageData = dec.dataUrl;
-            mediaCache.set(`msg:${conv.id}:${imageId}`, dec);
+            saveMediaBlob(`msg:${conv.id}:${imageId}`, dec);
           }
         }
         if (body.audioData) {
           const dec = decodeValidatedAudio(body.audioData);
           if (dec) {
             audioId = crypto.randomBytes(8).toString("hex");
-            mediaCache.set(`msg:${conv.id}:${audioId}`, dec);
+            audioData = dec.dataUrl;
+            saveMediaBlob(`msg:${conv.id}:${audioId}`, dec);
           }
         }
         if (!text && !imageId && !audioId) {
@@ -1923,6 +2229,7 @@ export function createMessengerModule(options = {}) {
           imageId,
           imageData,
           audioId,
+          audioData,
           replyTo,
           reactions: {},
           seenBy: [me.id],
@@ -2134,6 +2441,87 @@ export function createMessengerModule(options = {}) {
         return true;
       }
 
+      if (op === "pin-message" && method === "POST") {
+        const msgId = String(body.msgId || "").trim();
+        if (!msgId || conv.pinnedMessageId === msgId) {
+          conv.pinnedMessageId = "";
+        } else if (conv.messages.some((m) => m.id === msgId && !m.deleted)) {
+          conv.pinnedMessageId = msgId;
+        }
+        persistState();
+        broadcastToUsers(conv.memberIds, "conv_update", { convId: conv.id, reason: "pin_message" });
+        sendJson(res, 200, { ok: true, conversation: formatConversationSummary(conv, me.id), messages: formatMessagesForViewer(conv, me.id) }, respHeaders);
+        return true;
+      }
+
+      if (op === "poll" && method === "POST") {
+        const question = String(body.question || "").trim().slice(0, 160);
+        const rawOpts = Array.isArray(body.options) ? body.options : [];
+        const cleanOpts = rawOpts
+          .map((o) => String(o || "").trim().slice(0, 80))
+          .filter(Boolean)
+          .slice(0, 6);
+        if (question.length < 2 || cleanOpts.length < 2) {
+          sendJson(res, 400, { ok: false, error: "Informe uma pergunta e pelo menos 2 opções." }, respHeaders);
+          return true;
+        }
+        const now = Date.now();
+        const msg = {
+          id: crypto.randomBytes(6).toString("hex"),
+          senderId: me.id,
+          text: "",
+          imageId: "",
+          imageData: "",
+          audioId: "",
+          audioData: "",
+          poll: {
+            question,
+            options: cleanOpts.map((t, idx) => ({ id: `opt_${idx + 1}`, text: t, votes: [] })),
+          },
+          replyTo: null,
+          reactions: {},
+          seenBy: [me.id],
+          edited: false,
+          forwarded: false,
+          deleted: false,
+          createdAt: now,
+          timeUtc: new Date(now).toISOString().slice(11, 16) + " UTC",
+        };
+        conv.messages.push(msg);
+        if (conv.messages.length > MAX_MSGS_PER_CONV) conv.messages.shift();
+        conv.updatedAt = now;
+        persistState();
+        const pushTitle = conv.type === "group" ? `${conv.name} · ${me.name}` : me.name;
+        for (const uid of conv.memberIds) {
+          sendUserSse(uid, "message", { convId: conv.id, senderId: me.id, title: pushTitle, body: `📊 Enquete: ${question}` });
+        }
+        sendJson(res, 200, { ok: true, msgId: msg.id, messages: formatMessagesForViewer(conv, me.id) }, respHeaders);
+        return true;
+      }
+
+      if (op === "vote" && method === "POST") {
+        const msg = conv.messages.find((m) => m.id === body.msgId && !m.deleted && m.poll);
+        const optId = String(body.optionId || "").trim();
+        if (!msg) {
+          sendJson(res, 404, { ok: false }, respHeaders);
+          return true;
+        }
+        for (const opt of msg.poll.options || []) {
+          if (!Array.isArray(opt.votes)) opt.votes = [];
+          const hasMe = opt.votes.includes(me.id);
+          if (opt.id === optId) {
+            if (hasMe) opt.votes = opt.votes.filter((id) => id !== me.id);
+            else opt.votes.push(me.id);
+          } else if (hasMe) {
+            opt.votes = opt.votes.filter((id) => id !== me.id);
+          }
+        }
+        persistState();
+        broadcastToUsers(conv.memberIds, "conv_update", { convId: conv.id, reason: "poll_vote" });
+        sendJson(res, 200, { ok: true, messages: formatMessagesForViewer(conv, me.id) }, respHeaders);
+        return true;
+      }
+
       if (op === "typing" && method === "POST") {
         const others = conv.memberIds.filter((id) => id !== me.id);
         broadcastToUsers(others, "typing", { convId: conv.id, userName: me.name });
@@ -2159,7 +2547,7 @@ export function createMessengerModule(options = {}) {
         return true;
       }
       const id = `st_${crypto.randomBytes(6).toString("hex")}`;
-      if (decoded) mediaCache.set(`status:${id}`, decoded);
+      if (decoded) saveMediaBlob(`status:${id}`, decoded);
       const now = Date.now();
       statuses.set(id, {
         id,
@@ -2178,10 +2566,15 @@ export function createMessengerModule(options = {}) {
       return true;
     }
 
-    const stViewMatch = /^\/messenger\/api\/status\/([A-Za-z0-9_-]{4,32})\/view$/.exec(pathname);
+    const stViewMatch = /^\/messenger\/api\/status\/([A-Za-z0-9_-]{4,32})\/(view|delete|reply)$/.exec(pathname);
     if (stViewMatch && method === "POST") {
       const st = statuses.get(stViewMatch[1]);
-      if (st) {
+      const stOp = stViewMatch[2];
+      if (!st) {
+        sendJson(res, 404, { ok: false }, respHeaders);
+        return true;
+      }
+      if (stOp === "view") {
         if (!st.viewedBy.includes(me.id)) {
           st.viewedBy.push(me.id);
           persistState();
@@ -2189,8 +2582,88 @@ export function createMessengerModule(options = {}) {
         sendJson(res, 200, { ok: true, viewsCount: st.viewedBy.length }, respHeaders);
         return true;
       }
-      sendJson(res, 404, { ok: false }, respHeaders);
-      return true;
+      if (stOp === "delete") {
+        if (st.userId !== me.id) {
+          sendJson(res, 403, { ok: false, error: "Você só pode apagar o seu próprio Status." }, respHeaders);
+          return true;
+        }
+        statuses.delete(st.id);
+        mediaCache.delete(`status:${st.id}`);
+        persistState();
+        broadcastToAllOnline("status_update", { deletedId: st.id });
+        sendJson(res, 200, { ok: true, statuses: listActiveStatuses() }, respHeaders);
+        return true;
+      }
+      if (stOp === "reply") {
+        let body = {};
+        try {
+          body = await readJsonBody(req, 4096);
+        } catch {
+          sendJson(res, 400, { ok: false }, respHeaders);
+          return true;
+        }
+        const replyText = String(body.text || "").trim().slice(0, 400);
+        if (!replyText || st.userId === me.id || isBlockedBetween(me.id, st.userId)) {
+          sendJson(res, 400, { ok: false, error: "Não foi possível responder a este status." }, respHeaders);
+          return true;
+        }
+        let dm = null;
+        for (const c of conversations.values()) {
+          if (c.type === "dm" && c.memberIds.length === 2 && c.memberIds.includes(me.id) && c.memberIds.includes(st.userId)) {
+            dm = c;
+            break;
+          }
+        }
+        const now = Date.now();
+        if (!dm) {
+          dm = {
+            id: `dm_${crypto.randomBytes(6).toString("hex")}`,
+            type: "dm",
+            name: "",
+            description: "",
+            photoData: "",
+            hasPhoto: false,
+            pinnedMessageId: "",
+            inviteCode: "",
+            adminIds: [],
+            memberIds: [me.id, st.userId],
+            messages: [],
+            createdAt: now,
+            updatedAt: now,
+          };
+          conversations.set(dm.id, dm);
+        }
+        const author = users.get(st.userId);
+        dm.messages.push({
+          id: crypto.randomBytes(6).toString("hex"),
+          senderId: me.id,
+          text: replyText,
+          imageId: "",
+          imageData: "",
+          audioId: "",
+          audioData: "",
+          replyTo: {
+            id: st.id,
+            author: `Status de ${author ? author.name : "Contato"}`,
+            preview: (st.text || "📷 Foto no Status").slice(0, 70),
+          },
+          reactions: {},
+          seenBy: [me.id],
+          edited: false,
+          forwarded: false,
+          deleted: false,
+          createdAt: now,
+          timeUtc: new Date(now).toISOString().slice(11, 16) + " UTC",
+        });
+        dm.updatedAt = now;
+        persistState();
+        for (const uid of dm.memberIds) {
+          sendUserSse(uid, "message", { convId: dm.id, senderId: me.id, title: me.name, body: replyText.slice(0, 90) });
+          if (uid !== me.id) pushToUser(uid, me.name, `Respondeu seu status: ${replyText.slice(0, 70)}`, `msg-${dm.id}`, req).catch(() => {});
+        }
+        sendJson(res, 200, { ok: true, convId: dm.id }, respHeaders);
+        return true;
+      }
     }
 
     // Sinalização WebRTC Voz & Vídeo (1-a-1 entre quaisquer dois usuários): POST /messenger/api/call/signal
@@ -2208,6 +2681,10 @@ export function createMessengerModule(options = {}) {
       const callType = sig.callType === "video" ? "video" : "audio";
       if (!targetUserId || !users.has(targetUserId) || !["offer", "answer", "ice", "reject", "hangup", "busy"].includes(sigType)) {
         sendJson(res, 400, { ok: false }, respHeaders);
+        return true;
+      }
+      if (sigType === "offer" && isBlockedBetween(me.id, targetUserId)) {
+        sendJson(res, 403, { ok: false, error: "Contato bloqueado." }, respHeaders);
         return true;
       }
 

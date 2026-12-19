@@ -157,6 +157,15 @@
     });
   }
 
+  // Impressão da comanda térmica / 80mm (/admin/<token>/imprimir/<code>)
+  if (mode === "print-ticket") {
+    const printBtn = document.querySelector("[data-print-now]");
+    const closeBtn = document.querySelector("[data-print-close]");
+    if (printBtn) printBtn.addEventListener("click", function () { window.print(); });
+    if (closeBtn) closeBtn.addEventListener("click", function () { window.close(); });
+    return;
+  }
+
   // Carrinho ao vivo no formulário de pedido do cliente (/pedido/<token>)
   if (mode === "order-form") {
     const orderForm = document.querySelector("[data-order-form]");
@@ -311,12 +320,16 @@
         let totalQty = 0;
         let subtotal = 0;
         itemEls.forEach(function (card) {
-          const price = Number.parseFloat(card.dataset.itemPrice || "0") || 0;
-          const sel = card.querySelector("[data-cart-qty]");
-          const qty = sel ? Number.parseInt(sel.value || "0", 10) || 0 : 0;
+          const basePrice = Number.parseFloat(card.dataset.itemPrice || "0") || 0;
+          const qtyInp = card.querySelector("[data-cart-qty]");
+          const qty = qtyInp ? Number.parseInt(qtyInp.value || "0", 10) || 0 : 0;
+          let addonsUnit = 0;
+          card.querySelectorAll("[data-cart-addon]").forEach(function (cb) {
+            if (cb.checked) addonsUnit += Number.parseFloat(cb.dataset.addonPrice || "0") || 0;
+          });
           if (qty > 0) {
             totalQty += qty;
-            subtotal += price * qty;
+            subtotal += (basePrice + addonsUnit) * qty;
           }
         });
         subtotal = Math.round(subtotal * 100) / 100;
@@ -421,9 +434,64 @@
         }
       }
 
+      const storeSearchEl = orderForm.querySelector("[data-store-search]");
+      const storeCatBtns = Array.from(orderForm.querySelectorAll("[data-store-cat]"));
+      let activeStoreCat = "all";
+
+      function filterStoreItems() {
+        const q = storeSearchEl ? normKey(storeSearchEl.value) : "";
+        itemEls.forEach(function (card) {
+          const name = normKey(card.dataset.itemName || "");
+          const cat = card.dataset.itemCategory || "";
+          const catOk = activeStoreCat === "all" || cat === activeStoreCat;
+          const qOk = !q || name.includes(q) || normKey(cat).includes(q);
+          card.hidden = !(catOk && qOk);
+        });
+      }
+
+      if (storeSearchEl) storeSearchEl.addEventListener("input", filterStoreItems);
+      storeCatBtns.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          activeStoreCat = btn.dataset.storeCat || "all";
+          storeCatBtns.forEach(function (b) {
+            b.classList.toggle("active", b === btn);
+          });
+          filterStoreItems();
+        });
+      });
+
       itemEls.forEach(function (card) {
-        const sel = card.querySelector("[data-cart-qty]");
-        if (sel) sel.addEventListener("change", recalcCart);
+        const qtyInp = card.querySelector("[data-cart-qty]");
+        const disp = card.querySelector("[data-qty-display]");
+        const decBtn = card.querySelector("[data-qty-dec]");
+        const incBtn = card.querySelector("[data-qty-inc]");
+        const maxQty = Number.parseInt(card.dataset.itemMax || "20", 10) || 20;
+
+        function setQty(next) {
+          const clamped = Math.max(0, Math.min(maxQty, next));
+          if (qtyInp) qtyInp.value = String(clamped);
+          if (disp) disp.textContent = String(clamped);
+          recalcCart();
+        }
+
+        if (qtyInp && qtyInp.tagName === "SELECT") {
+          qtyInp.addEventListener("change", recalcCart);
+        }
+        if (decBtn) {
+          decBtn.addEventListener("click", function () {
+            const cur = qtyInp ? Number.parseInt(qtyInp.value || "0", 10) || 0 : 0;
+            setQty(cur - 1);
+          });
+        }
+        if (incBtn) {
+          incBtn.addEventListener("click", function () {
+            const cur = qtyInp ? Number.parseInt(qtyInp.value || "0", 10) || 0 : 0;
+            setQty(cur + 1);
+          });
+        }
+        card.querySelectorAll("[data-cart-addon]").forEach(function (cb) {
+          cb.addEventListener("change", recalcCart);
+        });
       });
       fulfillmentRadios.forEach(function (r) {
         r.addEventListener("change", recalcCart);
