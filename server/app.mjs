@@ -28,6 +28,11 @@ import {
 } from "./delivery.mjs";
 import { renderPrintableTicketHtml } from "./receipt-print.mjs";
 import {
+  extractRpIdFromOrigin,
+  verifyRegistrationResponse,
+  verifyAuthenticationResponse,
+} from "./webauthn.mjs";
+import {
   generateVapidKeys,
   isValidVapidKeys,
   sanitizePushSubscription,
@@ -44,6 +49,7 @@ const DEFAULT_KEY_FILE = path.join(__dirname, ".admin-key.json");
 const DEFAULT_VAPID_FILE = path.join(__dirname, ".vapid-keys.json");
 const DEFAULT_PUSH_SUBS_FILE = path.join(__dirname, ".push-subs.json");
 const DEFAULT_CHATS_FILE = path.join(__dirname, ".chats-state.json");
+const DEFAULT_PASSKEYS_FILE = path.join(__dirname, ".admin-passkeys.json");
 
 const HOST = process.env.HOST || "127.0.0.1";
 const PORT = Number(process.env.PORT || 8080);
@@ -548,9 +554,17 @@ function renderAdminSetupPage(errorMsg = "") {
   );
 }
 
-function renderAdminLoginPage(errorMsg = "", showLoader = false) {
+function renderAdminLoginPage(errorMsg = "", showLoader = false, hasFaceId = false) {
   const errorBanner = errorMsg
     ? `<div class="alert alert-error" role="alert">${escapeHtml(errorMsg)}</div>`
+    : "";
+
+  const faceIdBox = hasFaceId
+    ? `<div class="faceid-login-box" data-webauthn-login-box>
+        <button class="button primary full faceid-btn" type="button" data-webauthn-login>🔓 Entrar com Face ID / Biometria</button>
+        <p class="muted-small faceid-msg" data-webauthn-login-msg hidden></p>
+        <div class="faceid-divider"><span>ou entre com sua chave</span></div>
+      </div>`
     : "";
 
   const loaderHtml =
@@ -573,9 +587,14 @@ function renderAdminLoginPage(errorMsg = "", showLoader = false) {
       <span class="badge"><span class="status-dot" aria-hidden="true"></span>Acesso Restrito</span>
       <h1>App Natal</h1>
       <p class="lead-small">
-        Digite a sua chave única para entrar no painel. A sessão permanece ativa sem limite de tempo até você sair.
+        ${
+          hasFaceId
+            ? "Use o Face ID / Biometria do seu aparelho ou digite sua chave única para entrar no painel."
+            : "Digite a sua chave única para entrar no painel. A sessão permanece ativa sem limite de tempo até você sair."
+        }
       </p>
       ${errorBanner}
+      ${faceIdBox}
       <form class="order-form" method="POST" action="/admin">
         <div class="form-row">
           <label for="admin_key">Sua chave de acesso</label>
@@ -2442,12 +2461,53 @@ function renderAdminConfigPage(
         </div>
       </div>`;
 
+  const passkeysList = Array.isArray(extraMeta.passkeys) ? extraMeta.passkeys : [];
+  const passkeysHtml =
+    passkeysList.length > 0
+      ? `<div class="stack-list faceid-list">
+          ${passkeysList
+            .map(
+              (pk) => `<div class="faceid-device-row">
+                <div>
+                  <strong>📱 ${escapeHtml(pk.deviceName || "Aparelho cadastrado")}</strong>
+                  <div class="muted-small">Ativado em ${escapeHtml(pk.createdUtc || "")}${pk.lastUsedUtc ? ` · Último uso: ${escapeHtml(pk.lastUsedUtc)}` : ""}</div>
+                </div>
+                <form method="POST" action="${escapeHtml(basePath)}/remover-faceid">
+                  <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
+                  <input type="hidden" name="cred_id" value="${escapeHtml(pk.id)}">
+                  <button class="button sm danger" type="submit">Remover</button>
+                </form>
+              </div>`
+            )
+            .join("")}
+        </div>`
+      : `<p class="muted-small">Nenhum aparelho cadastrado ainda. Toque no botão abaixo no seu iPhone, Android, Mac ou Windows para entrar sem digitar senha.</p>`;
+
+  const faceIdCard = `
+    <div class="pwa-card" data-webauthn-card>
+      <div class="pwa-card-head">
+        <div>
+          <strong>🔐 Login com Face ID / Biometria</strong>
+          <div class="muted-small">Entre no painel Admin em 1 toque usando Face ID (iPhone/iPad), Touch ID, Digital ou Windows Hello (criptografia FIDO2/Passkey).</div>
+        </div>
+        <span class="badge ${passkeysList.length > 0 ? "" : "badge-neutral"}">${passkeysList.length > 0 ? `${passkeysList.length} ativo(s)` : "Inativo"}</span>
+      </div>
+      <div class="inline-pair faceid-reg-row">
+        <input type="text" maxlength="40" placeholder="Nome deste aparelho (ex.: Meu iPhone)" data-webauthn-device-name>
+        <button class="button sm primary" type="button" data-webauthn-register>🔓 Ativar Face ID neste aparelho</button>
+      </div>
+      <p class="muted-small faceid-msg" data-webauthn-register-msg hidden></p>
+      ${passkeysHtml}
+    </div>`;
+
   const body = `
     <section class="panel panel-medium">
       <h1>Configurações</h1>
       <p class="lead-small">
         Ajuste a taxa de entrega, o recebimento via Pix automático (Mercado Pago) e o modelo padrão das mensagens de convite.
       </p>
+
+      ${faceIdCard}
 
       ${mpStatusCard}
 
@@ -3359,6 +3419,7 @@ export function createAppServer(options = {}) {
   const vapidPath = options.vapidPath || DEFAULT_VAPID_FILE;
   const pushSubsPath = options.pushSubsPath || DEFAULT_PUSH_SUBS_FILE;
   const chatsPath = options.chatsPath || DEFAULT_CHATS_FILE;
+  const passkeysPath = options.passkeysPath || DEFAULT_PASSKEYS_FILE;
   const cloudStore = createCloudStore({
     upstashUrl: options.upstashUrl,
     upstashToken: options.upstashToken,
@@ -3603,6 +3664,36 @@ export function createAppServer(options = {}) {
     }
   }
 
+  let adminPasskeys = (() => {
+    const saved = cloudStore.loadLocalJson(passkeysPath, []);
+    return Array.isArray(saved) ? saved.filter((p) => p && p.id && p.publicKeySpkiB64).slice(-12) : [];
+  })();
+  const webauthnChallenges = new Map(); // challenge -> { type, expiresAt }
+
+  function persistPasskeys() {
+    cloudStore.saveLocalJson(passkeysPath, adminPasskeys);
+    if (cloudStore.enabled) {
+      cloudStore.setJson("passkeys", adminPasskeys).catch(() => {});
+    }
+  }
+
+  function issueWebauthnChallenge(type) {
+    const now = Date.now();
+    for (const [k, v] of webauthnChallenges.entries()) {
+      if (now >= v.expiresAt) webauthnChallenges.delete(k);
+    }
+    const challenge = crypto.randomBytes(32).toString("base64url");
+    webauthnChallenges.set(challenge, { type, expiresAt: now + 2 * 60 * 1000 });
+    return challenge;
+  }
+
+  function consumeWebauthnChallenge(challenge, expectedType) {
+    const rec = webauthnChallenges.get(challenge);
+    if (!rec) return false;
+    webauthnChallenges.delete(challenge);
+    return rec.type === expectedType && Date.now() < rec.expiresAt;
+  }
+
   function serializeOrdersForCloud() {
     const now = Date.now();
     const out = [];
@@ -3740,7 +3831,7 @@ export function createAppServer(options = {}) {
     if (hydrationPromise) return hydrationPromise;
     hydrationPromise = (async () => {
       try {
-        const [remoteCatalog, remoteSettings, remoteCoupons, remoteOrders, remoteVapid, remoteSubs, remoteChats] = await Promise.all([
+        const [remoteCatalog, remoteSettings, remoteCoupons, remoteOrders, remoteVapid, remoteSubs, remoteChats, remotePasskeys] = await Promise.all([
           cloudStore.getJson("catalog"),
           cloudStore.getJson("settings"),
           cloudStore.getJson("coupons"),
@@ -3748,6 +3839,7 @@ export function createAppServer(options = {}) {
           cloudStore.getJson("vapid"),
           cloudStore.getJson("push_subs"),
           cloudStore.getJson("chats"),
+          cloudStore.getJson("passkeys"),
         ]);
 
         if (Array.isArray(remoteCatalog) && remoteCatalog.length > 0) {
@@ -3763,6 +3855,16 @@ export function createAppServer(options = {}) {
         }
         if (Array.isArray(remoteCoupons)) {
           couponsList = remoteCoupons;
+        }
+        if (Array.isArray(remotePasskeys) && remotePasskeys.length > 0) {
+          const mergedPk = [];
+          for (const pk of [...remotePasskeys, ...adminPasskeys]) {
+            if (pk && pk.id && pk.publicKeySpkiB64 && !mergedPk.some((x) => x.id === pk.id)) {
+              mergedPk.push(pk);
+            }
+          }
+          adminPasskeys = mergedPk.slice(-12);
+          cloudStore.saveLocalJson(passkeysPath, adminPasskeys);
         }
         if (!isValidVapidKeys({ publicKey: envVapidPub, privateKey: envVapidPriv })) {
           if (isValidVapidKeys(remoteVapid)) {
@@ -5584,6 +5686,95 @@ export function createAppServer(options = {}) {
       return;
     }
 
+    // WebAuthn / Face ID: opções de login (público, com rate limit)
+    if (pathname === "/admin/webauthn/login-options" && method === "POST") {
+      const ip = getClientIp(req);
+      const rl = adminLoginLimiter.check(ip);
+      if (!rl.allowed) {
+        sendJson(res, 429, { ok: false, error: `Muitas tentativas. Aguarde ${Math.ceil(rl.retryAfterSec / 60)} min.` }, respHeaders);
+        return;
+      }
+      if (!hasConfiguredAdminKey() || adminPasskeys.length === 0) {
+        sendJson(res, 404, { ok: false, error: "Nenhum Face ID / Biometria cadastrado ainda." }, respHeaders);
+        return;
+      }
+      const origin = getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride);
+      const rpId = extractRpIdFromOrigin(origin);
+      const challenge = issueWebauthnChallenge("login");
+      sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          challenge,
+          rpId,
+          timeout: 60000,
+          userVerification: "required",
+          allowCredentials: adminPasskeys.map((pk) => ({
+            id: pk.id,
+            type: "public-key",
+          })),
+        },
+        respHeaders
+      );
+      return;
+    }
+
+    // WebAuthn / Face ID: verificação criptográfica do login
+    if (pathname === "/admin/webauthn/login-verify" && method === "POST") {
+      const ip = getClientIp(req);
+      const rl = adminLoginLimiter.check(ip);
+      if (!rl.allowed) {
+        sendJson(res, 429, { ok: false, error: `Muitas tentativas. Aguarde ${Math.ceil(rl.retryAfterSec / 60)} min.` }, respHeaders);
+        return;
+      }
+      let body;
+      try {
+        body = await readJsonBody(req, 32768);
+      } catch {
+        sendJson(res, 400, { ok: false, error: "Dados inválidos." }, respHeaders);
+        return;
+      }
+      const credId = String(body?.id || "").trim();
+      const challenge = String(body?.challenge || "").trim();
+      const stored = adminPasskeys.find((pk) => pk.id === credId);
+      if (!stored || !consumeWebauthnChallenge(challenge, "login")) {
+        adminLoginLimiter.recordFailure(ip);
+        sendJson(res, 401, { ok: false, error: "Desafio expirado ou credencial não reconhecida." }, respHeaders);
+        return;
+      }
+      const origin = getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride);
+      const rpId = extractRpIdFromOrigin(origin);
+      const check = verifyAuthenticationResponse({
+        storedCredential: stored,
+        clientDataJSONB64: body?.response?.clientDataJSON || "",
+        authenticatorDataB64: body?.response?.authenticatorData || "",
+        signatureB64: body?.response?.signature || "",
+        expectedChallenge: challenge,
+        expectedOrigin: origin,
+        expectedRpId: rpId,
+      });
+      if (!check.ok) {
+        adminLoginLimiter.recordFailure(ip);
+        sendJson(res, 401, { ok: false, error: check.error || "Falha na verificação do Face ID." }, respHeaders);
+        return;
+      }
+      adminLoginLimiter.reset(ip);
+      stored.signCount = check.newSignCount || stored.signCount || 0;
+      stored.lastUsedUtc = new Date().toISOString().replace("T", " ").slice(0, 16) + " UTC";
+      persistPasskeys();
+      const adminToken = createAdminSession();
+      const bodyBuf = Buffer.from(JSON.stringify({ ok: true, redirectUrl: `/admin/${adminToken}` }), "utf8");
+      res.writeHead(200, {
+        ...respHeaders,
+        "Set-Cookie": buildAdminCookie(adminToken, req),
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": String(bodyBuf.length),
+      });
+      res.end(bodyBuf);
+      return;
+    }
+
     // Entrada do Admin: /admin (configuração inicial ou login com chave pessoal + cookie HttpOnly + rate limit)
     if (pathname === "/admin") {
       if (!hasConfiguredAdminKey()) {
@@ -5599,7 +5790,7 @@ export function createAppServer(options = {}) {
           return;
         }
         const skipLoader = (req.url || "").includes("ready=1");
-        sendHtml(res, 200, renderAdminLoginPage("", !skipLoader), method, respHeaders);
+        sendHtml(res, 200, renderAdminLoginPage("", !skipLoader, adminPasskeys.length > 0), method, respHeaders);
         return;
       }
 
@@ -5610,7 +5801,7 @@ export function createAppServer(options = {}) {
           sendHtml(
             res,
             429,
-            renderAdminLoginPage(`Muitas tentativas incorretas. Aguarde ${Math.ceil(rl.retryAfterSec / 60)} min e tente novamente.`, false)
+            renderAdminLoginPage(`Muitas tentativas incorretas. Aguarde ${Math.ceil(rl.retryAfterSec / 60)} min e tente novamente.`, false, adminPasskeys.length > 0)
           );
           return;
         }
@@ -5618,13 +5809,13 @@ export function createAppServer(options = {}) {
         try {
           params = await readFormBody(req);
         } catch {
-          sendHtml(res, 413, renderAdminLoginPage("Requisição muito grande.", false));
+          sendHtml(res, 413, renderAdminLoginPage("Requisição muito grande.", false, adminPasskeys.length > 0));
           return;
         }
         const providedKey = (params.get("admin_key") || "").trim();
         if (!verifyAdminLoginKey(providedKey)) {
           adminLoginLimiter.recordFailure(ip);
-          sendHtml(res, 403, renderAdminLoginPage("Chave de acesso inválida.", false));
+          sendHtml(res, 403, renderAdminLoginPage("Chave de acesso inválida.", false, adminPasskeys.length > 0));
           return;
         }
         adminLoginLimiter.reset(ip);
@@ -5802,7 +5993,7 @@ export function createAppServer(options = {}) {
 
     // Painel autenticado do Admin (6 páginas separadas, sem limite de tempo)
     const adminMatch =
-      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|imprimir|exportar-pedidos|exportar-csv|exportar-catalogo|exportar-backup|gerar-link|revogar-link|status-pedido|pagamento-pedido|verificar-pix|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|chat-enviar-link|chat-apagar-msg|chat-editar-msg|chat-reagir|chat-fixar|chat-limpar|chat-estender|encerrar-chat|perfil-admin|call-signal|adicionar-produto|editar-produto|pausar-produto|remover-produto|importar-catalogo|importar-backup|adicionar-cupom|remover-cupom|salvar-config|toggle-loja|testar-mp|testar-banco|push-inscrever|push-testar|sair))?(?:\/([A-Za-z0-9_-]{8,64}))?$/.exec(
+      /^\/admin\/([A-Za-z0-9_-]{20,64})(?:\/(links|encomendas|chat|produtos|cupons|config|imprimir|exportar-pedidos|exportar-csv|exportar-catalogo|exportar-backup|gerar-link|revogar-link|status-pedido|pagamento-pedido|verificar-pix|apagar-pedido|limpar-pedidos|criar-chat|chat-enviar|chat-enviar-link|chat-apagar-msg|chat-editar-msg|chat-reagir|chat-fixar|chat-limpar|chat-estender|encerrar-chat|perfil-admin|call-signal|adicionar-produto|editar-produto|pausar-produto|remover-produto|importar-catalogo|importar-backup|adicionar-cupom|remover-cupom|salvar-config|toggle-loja|testar-mp|testar-banco|push-inscrever|push-testar|webauthn-register-options|webauthn-register-verify|remover-faceid|sair))?(?:\/([A-Za-z0-9_-]{8,64}))?$/.exec(
         pathname
       );
     if (adminMatch) {
@@ -5811,7 +6002,7 @@ export function createAppServer(options = {}) {
       const subToken = adminMatch[3] || "";
       const adminSession = adminSessions.get(adminToken);
       if (!adminSession) {
-        sendHtml(res, 403, renderAdminLoginPage("Sessão encerrada. Entre novamente com sua chave."), method, respHeaders);
+        sendHtml(res, 403, renderAdminLoginPage("Sessão encerrada. Entre novamente com sua chave.", false, adminPasskeys.length > 0), method, respHeaders);
         return;
       }
 
@@ -5983,6 +6174,7 @@ export function createAppServer(options = {}) {
                 vapidPublicKey: vapidKeys.publicKey,
                 pushCount: pushSubs.length,
                 dbStatus: cloudStore.status,
+                passkeys: adminPasskeys,
               }
             ),
             method,
@@ -6013,6 +6205,100 @@ export function createAppServer(options = {}) {
 
       const action = segment;
       if (!pageSegments.has(action) && method === "POST") {
+        // WebAuthn / Face ID: gerar opções de cadastro no aparelho do Admin
+        if (action === "webauthn-register-options") {
+          let body = null;
+          try {
+            body = await readJsonBody(req, 4096);
+          } catch {
+            sendJson(res, 400, { ok: false, error: "Requisição inválida." }, respHeaders);
+            return;
+          }
+          if (!safeEqual(adminSession.csrf, String(body?.csrf || ""))) {
+            sendJson(res, 403, { ok: false, error: "Sessão expirada." }, respHeaders);
+            return;
+          }
+          const origin = getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride);
+          const rpId = extractRpIdFromOrigin(origin);
+          const challenge = issueWebauthnChallenge("register");
+          sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              challenge,
+              rp: { name: appSettings.appName || "App Natal", id: rpId },
+              user: {
+                id: Buffer.from("app-natal-admin").toString("base64url"),
+                name: "admin",
+                displayName: "Administrador · App Natal",
+              },
+              pubKeyCredParams: [
+                { type: "public-key", alg: -7 },
+                { type: "public-key", alg: -257 },
+              ],
+              timeout: 60000,
+              attestation: "none",
+              authenticatorSelection: {
+                authenticatorAttachment: "platform",
+                userVerification: "required",
+                residentKey: "preferred",
+              },
+              excludeCredentials: adminPasskeys.map((pk) => ({ id: pk.id, type: "public-key" })),
+            },
+            respHeaders
+          );
+          return;
+        }
+
+        // WebAuthn / Face ID: validar e salvar nova credencial biométrica
+        if (action === "webauthn-register-verify") {
+          let body = null;
+          try {
+            body = await readJsonBody(req, 32768);
+          } catch {
+            sendJson(res, 400, { ok: false, error: "Dados inválidos." }, respHeaders);
+            return;
+          }
+          if (!safeEqual(adminSession.csrf, String(body?.csrf || ""))) {
+            sendJson(res, 403, { ok: false, error: "Sessão expirada." }, respHeaders);
+            return;
+          }
+          const challenge = String(body?.challenge || "").trim();
+          if (!consumeWebauthnChallenge(challenge, "register")) {
+            sendJson(res, 400, { ok: false, error: "Desafio expirado. Tente novamente." }, respHeaders);
+            return;
+          }
+          const origin = getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride);
+          const rpId = extractRpIdFromOrigin(origin);
+          const check = verifyRegistrationResponse({
+            credentialId: body?.id || "",
+            clientDataJSONB64: body?.response?.clientDataJSON || "",
+            attestationObjectB64: body?.response?.attestationObject || "",
+            publicKeySpkiB64: body?.response?.publicKey || "",
+            expectedChallenge: challenge,
+            expectedOrigin: origin,
+            expectedRpId: rpId,
+          });
+          if (!check.ok) {
+            sendJson(res, 400, { ok: false, error: check.error || "Não foi possível ativar o Face ID." }, respHeaders);
+            return;
+          }
+          const deviceName = String(body?.deviceName || "").trim().slice(0, 40) || "Meu Aparelho";
+          const createdUtc = new Date().toISOString().replace("T", " ").slice(0, 16) + " UTC";
+          adminPasskeys = adminPasskeys.filter((pk) => pk.id !== check.credential.id);
+          adminPasskeys.push({
+            ...check.credential,
+            deviceName,
+            createdUtc,
+            lastUsedUtc: "",
+          });
+          adminPasskeys = adminPasskeys.slice(-12);
+          persistPasskeys();
+          sendJson(res, 200, { ok: true, count: adminPasskeys.length }, respHeaders);
+          return;
+        }
+
         // Endpoint JSON para sinalização WebRTC (voz/vídeo) pelo Admin: POST /admin/<token>/call-signal
         if (action === "call-signal") {
           let sig = null;
@@ -6844,6 +7130,19 @@ export function createAppServer(options = {}) {
             resPush.sent > 0
               ? { type: "ok", message: `Notificação de teste enviada para ${resPush.sent} aparelho(s)!` }
               : { type: "error", message: "Nenhum aparelho recebeu o teste. Ative as notificações neste aparelho novamente." };
+          res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/config` });
+          res.end();
+          return;
+        }
+
+        if (action === "remover-faceid") {
+          const credId = (params.get("cred_id") || "").trim();
+          const before = adminPasskeys.length;
+          adminPasskeys = adminPasskeys.filter((pk) => pk.id !== credId);
+          if (adminPasskeys.length < before) {
+            persistPasskeys();
+            adminSession.flash = { type: "ok", message: "Aparelho de Face ID / Biometria removido." };
+          }
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/config` });
           res.end();
           return;

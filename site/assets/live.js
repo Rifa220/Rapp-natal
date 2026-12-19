@@ -127,6 +127,199 @@
       applyInstalledState();
     });
 
+    // ===== WebAuthn / Face ID / Biometria (Login no /admin e Cadastro em Configurações) =====
+    function b64UrlToBytes(b64url) {
+      const pad = "=".repeat((4 - (b64url.length % 4)) % 4);
+      const b64 = (b64url + pad).replace(/-/g, "+").replace(/_/g, "/");
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    }
+
+    function bytesToB64Url(buf) {
+      const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+
+    const faceIdLoginBtn = document.querySelector("[data-webauthn-login]");
+    const faceIdLoginMsg = document.querySelector("[data-webauthn-login-msg]");
+    if (faceIdLoginBtn) {
+      faceIdLoginBtn.addEventListener("click", async function () {
+        if (!window.PublicKeyCredential || !navigator.credentials || !navigator.credentials.get) {
+          if (faceIdLoginMsg) {
+            faceIdLoginMsg.textContent = "Este navegador não suporta Face ID / Biometria. Digite sua chave abaixo.";
+            faceIdLoginMsg.hidden = false;
+          }
+          return;
+        }
+        faceIdLoginBtn.disabled = true;
+        if (faceIdLoginMsg) {
+          faceIdLoginMsg.textContent = "Aguardando confirmação do Face ID / Biometria...";
+          faceIdLoginMsg.hidden = false;
+        }
+        try {
+          const optRes = await fetch("/admin/webauthn/login-options", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+            credentials: "same-origin",
+            cache: "no-store",
+          });
+          const opts = await optRes.json().catch(function () { return {}; });
+          if (!optRes.ok || !opts.ok) {
+            throw new Error(opts.error || "Não foi possível iniciar o Face ID.");
+          }
+          const cred = await navigator.credentials.get({
+            publicKey: {
+              challenge: b64UrlToBytes(opts.challenge),
+              rpId: opts.rpId,
+              timeout: opts.timeout || 60000,
+              userVerification: opts.userVerification || "required",
+              allowCredentials: (opts.allowCredentials || []).map(function (c) {
+                return { id: b64UrlToBytes(c.id), type: "public-key" };
+              }),
+            },
+          });
+          if (!cred || !cred.response) throw new Error("Verificação cancelada.");
+          const verRes = await fetch("/admin/webauthn/login-verify", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "same-origin",
+            cache: "no-store",
+            body: JSON.stringify({
+              id: cred.id,
+              challenge: opts.challenge,
+              response: {
+                clientDataJSON: bytesToB64Url(cred.response.clientDataJSON),
+                authenticatorData: bytesToB64Url(cred.response.authenticatorData),
+                signature: bytesToB64Url(cred.response.signature),
+              },
+            }),
+          });
+          const ver = await verRes.json().catch(function () { return {}; });
+          if (!verRes.ok || !ver.ok || !ver.redirectUrl) {
+            throw new Error(ver.error || "Face ID não autorizado.");
+          }
+          if (faceIdLoginMsg) faceIdLoginMsg.textContent = "Face ID confirmado! Abrindo painel...";
+          window.location.href = ver.redirectUrl;
+        } catch (err) {
+          faceIdLoginBtn.disabled = false;
+          if (faceIdLoginMsg) {
+            const msg =
+              err && err.name === "NotAllowedError"
+                ? "Face ID cancelado ou tempo esgotado. Toque novamente ou use sua chave."
+                : String((err && err.message) || "Erro ao validar Face ID.");
+            faceIdLoginMsg.textContent = msg;
+            faceIdLoginMsg.hidden = false;
+          }
+        }
+      });
+    }
+
+    const faceIdRegBtn = document.querySelector("[data-webauthn-register]");
+    const faceIdRegMsg = document.querySelector("[data-webauthn-register-msg]");
+    const faceIdNameInp = document.querySelector("[data-webauthn-device-name]");
+    if (faceIdRegBtn) {
+      faceIdRegBtn.addEventListener("click", async function () {
+        if (!window.PublicKeyCredential || !navigator.credentials || !navigator.credentials.create) {
+          if (faceIdRegMsg) {
+            faceIdRegMsg.textContent = "Este navegador/aparelho não suporta cadastro de Face ID / Passkey (requer HTTPS).";
+            faceIdRegMsg.hidden = false;
+          }
+          return;
+        }
+        const liveBase = body.dataset.liveBase || "";
+        const liveCsrf = body.dataset.liveCsrf || "";
+        if (!liveBase || !liveCsrf) return;
+
+        faceIdRegBtn.disabled = true;
+        if (faceIdRegMsg) {
+          faceIdRegMsg.textContent = "Confirme com seu Face ID / Biometria no aparelho...";
+          faceIdRegMsg.hidden = false;
+        }
+        try {
+          const optRes = await fetch(liveBase + "/webauthn-register-options", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "same-origin",
+            cache: "no-store",
+            body: JSON.stringify({ csrf: liveCsrf }),
+          });
+          const opts = await optRes.json().catch(function () { return {}; });
+          if (!optRes.ok || !opts.ok) {
+            throw new Error(opts.error || "Não foi possível preparar o cadastro do Face ID.");
+          }
+          const cred = await navigator.credentials.create({
+            publicKey: {
+              challenge: b64UrlToBytes(opts.challenge),
+              rp: opts.rp,
+              user: {
+                id: b64UrlToBytes(opts.user.id),
+                name: opts.user.name,
+                displayName: opts.user.displayName,
+              },
+              pubKeyCredParams: opts.pubKeyCredParams,
+              timeout: opts.timeout || 60000,
+              attestation: "none",
+              authenticatorSelection: opts.authenticatorSelection,
+              excludeCredentials: (opts.excludeCredentials || []).map(function (c) {
+                return { id: b64UrlToBytes(c.id), type: "public-key" };
+              }),
+            },
+          });
+          if (!cred || !cred.response) throw new Error("Cadastro cancelado.");
+          let pubKeyB64 = "";
+          try {
+            if (typeof cred.response.getPublicKey === "function") {
+              const pkBuf = cred.response.getPublicKey();
+              if (pkBuf) pubKeyB64 = bytesToB64Url(pkBuf);
+            }
+          } catch {}
+          const defaultDev = isIos ? "iPhone / iPad (Face ID)" : isAndroid ? "Android (Biometria)" : "Meu Aparelho";
+          const deviceName = (faceIdNameInp && faceIdNameInp.value.trim()) || defaultDev;
+
+          const verRes = await fetch(liveBase + "/webauthn-register-verify", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "same-origin",
+            cache: "no-store",
+            body: JSON.stringify({
+              csrf: liveCsrf,
+              challenge: opts.challenge,
+              id: cred.id,
+              deviceName: deviceName,
+              response: {
+                clientDataJSON: bytesToB64Url(cred.response.clientDataJSON),
+                attestationObject: bytesToB64Url(cred.response.attestationObject),
+                publicKey: pubKeyB64,
+              },
+            }),
+          });
+          const ver = await verRes.json().catch(function () { return {}; });
+          if (!verRes.ok || !ver.ok) {
+            throw new Error(ver.error || "Erro ao salvar Face ID.");
+          }
+          if (faceIdRegMsg) faceIdRegMsg.textContent = "✅ Face ID ativado com sucesso! Atualizando...";
+          setTimeout(function () { window.location.reload(); }, 600);
+        } catch (err) {
+          faceIdRegBtn.disabled = false;
+          if (faceIdRegMsg) {
+            const msg =
+              err && err.name === "InvalidStateError"
+                ? "Este aparelho já está cadastrado com Face ID!"
+                : err && err.name === "NotAllowedError"
+                  ? "Confirmação biométrica cancelada."
+                  : String((err && err.message) || "Não foi possível ativar o Face ID neste aparelho.");
+            faceIdRegMsg.textContent = msg;
+            faceIdRegMsg.hidden = false;
+          }
+        }
+      });
+    }
+
     if (mode === "pwa") return;
   }
 
