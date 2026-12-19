@@ -40,6 +40,25 @@ function normalizeHandle(raw) {
     .slice(0, 24);
 }
 
+function normalizeEmail(raw) {
+  const clean = String(raw || "").trim().toLowerCase().slice(0, 120);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean)) return "";
+  return clean;
+}
+
+function generateUniqueHandle(emailOrName, existingMap) {
+  const baseRaw = String(emailOrName || "usuario").split("@")[0];
+  let base = normalizeHandle(baseRaw);
+  if (base.length < 3) base = `user${base}`;
+  base = base.slice(0, 18);
+  if (!existingMap.has(base)) return base;
+  for (let i = 1; i <= 999; i++) {
+    const cand = `${base}${i}`.slice(0, 24);
+    if (!existingMap.has(cand)) return cand;
+  }
+  return `${base.slice(0, 14)}${crypto.randomBytes(3).toString("hex")}`;
+}
+
 function hashPassword(plain) {
   const salt = crypto.randomBytes(16).toString("hex");
   const hash = crypto.scryptSync(plain, salt, 32).toString("hex");
@@ -176,14 +195,15 @@ function renderMessengerHtml(inviteCode = "") {
 
       <form class="wa-form" data-login-form>
         <div class="wa-field">
-          <label for="login_handle">Seu @usuário</label>
-          <input id="login_handle" name="handle" type="text" maxlength="25" autocomplete="username" placeholder="ex: maria.silva" required>
+          <label for="login_email">Seu e-mail</label>
+          <input id="login_email" name="email" type="email" maxlength="120" autocomplete="email" inputmode="email" placeholder="seuemail@exemplo.com" required>
         </div>
         <div class="wa-field">
           <label for="login_pass">Sua senha</label>
           <input id="login_pass" name="password" type="password" minlength="4" maxlength="64" autocomplete="current-password" placeholder="Digite sua senha" required>
         </div>
         <button class="wa-btn wa-btn-primary wa-btn-full" type="submit">Entrar no Natal Chat</button>
+        <p class="wa-muted-xs wa-center">🔒 Seu login fica salvo automaticamente neste aparelho.</p>
       </form>
 
       <form class="wa-form" data-register-form hidden>
@@ -203,8 +223,8 @@ function renderMessengerHtml(inviteCode = "") {
           <input id="reg_name" name="name" type="text" maxlength="50" placeholder="Ex.: Maria Silva" required>
         </div>
         <div class="wa-field">
-          <label for="reg_handle">Escolha seu @usuário único</label>
-          <input id="reg_handle" name="handle" type="text" maxlength="24" placeholder="ex: maria (letras, números, . ou _)" required>
+          <label for="reg_email">Seu e-mail (para entrar sempre que precisar)</label>
+          <input id="reg_email" name="email" type="email" maxlength="120" autocomplete="email" inputmode="email" placeholder="seuemail@exemplo.com" required>
         </div>
         <div class="wa-field">
           <label for="reg_bio">Recado / Sobre (opcional)</label>
@@ -215,6 +235,7 @@ function renderMessengerHtml(inviteCode = "") {
           <input id="reg_pass" name="password" type="password" minlength="4" maxlength="64" autocomplete="new-password" placeholder="Crie sua senha" required>
         </div>
         <button class="wa-btn wa-btn-primary wa-btn-full" type="submit">Criar perfil e entrar</button>
+        <p class="wa-muted-xs wa-center">🔒 Sua conta fica conectada automaticamente neste aparelho.</p>
       </form>
 
       <div class="wa-install-box" data-pwa-box>
@@ -339,6 +360,11 @@ function renderMessengerHtml(inviteCode = "") {
               <label for="prof_name">Seu nome</label>
               <input id="prof_name" name="name" type="text" maxlength="50" required>
               <span class="wa-muted-xs">Este nome aparece nos chats, grupos e na tela quando você liga para alguém.</span>
+            </div>
+            <div class="wa-profile-card">
+              <label for="prof_email">Seu e-mail de login</label>
+              <input id="prof_email" name="email" type="email" maxlength="120" autocomplete="email" placeholder="seuemail@exemplo.com">
+              <span class="wa-muted-xs">Usado apenas para entrar na sua conta (não aparece para outras pessoas).</span>
             </div>
             <div class="wa-profile-card">
               <label for="prof_bio">Recado / Sobre</label>
@@ -668,6 +694,7 @@ export function createMessengerModule(options = {}) {
 
   const users = new Map(); // userId -> user
   const userIdByHandle = new Map(); // handle -> userId
+  const userIdByEmail = new Map(); // email -> userId
   const sessions = new Map(); // sid -> userId
   const conversations = new Map(); // convId -> conv
   const convIdByInvite = new Map(); // inviteCode -> convId
@@ -682,6 +709,7 @@ export function createMessengerModule(options = {}) {
     const state = {
       users: [...users.values()].map((u) => ({
         id: u.id,
+        email: u.email || "",
         handle: u.handle,
         name: u.name,
         bio: u.bio,
@@ -694,7 +722,7 @@ export function createMessengerModule(options = {}) {
         lastSeenAt: u.lastSeenAt || now,
         createdAt: u.createdAt || now,
       })),
-      sessions: [...sessions.entries()].slice(-500),
+      sessions: [...sessions.entries()].slice(-2000),
       callHistory: callHistory.slice(-120),
       conversations: [...conversations.values()].map((c) => {
         const recentMsgs = (c.messages || []).slice(-MAX_MSGS_PER_CONV);
@@ -770,6 +798,7 @@ export function createMessengerModule(options = {}) {
         if (decoded) mediaCache.set(`user:${raw.id}`, decoded);
         users.set(raw.id, {
           id: raw.id,
+          email: normalizeEmail(raw.email || ""),
           handle: raw.handle,
           name: raw.name || raw.handle,
           bio: raw.bio || "Disponível no Natal Chat",
@@ -784,6 +813,8 @@ export function createMessengerModule(options = {}) {
           createdAt: Number(raw.createdAt || now),
         });
         userIdByHandle.set(raw.handle, raw.id);
+        const normMail = normalizeEmail(raw.email || "");
+        if (normMail) userIdByEmail.set(normMail, raw.id);
       }
     }
     if (Array.isArray(state.sessions)) {
@@ -875,6 +906,15 @@ export function createMessengerModule(options = {}) {
       online: isUserOnline(u.id),
       lastSeenAt: u.lastSeenAt || 0,
       colorIdx: colorIndexForId(u.id),
+    };
+  }
+
+  function formatSelfUser(u) {
+    const pub = formatPublicUser(u);
+    if (!pub) return null;
+    return {
+      ...pub,
+      email: u.email || "",
     };
   }
 
@@ -1101,9 +1141,21 @@ export function createMessengerModule(options = {}) {
     return out.sort((a, b) => b.createdAt - a.createdAt);
   }
 
-  function getAuthUser(req) {
+  function getSessionIdFromReq(req) {
     const cookies = parseCookies(req);
-    const sid = cookies[SESSION_COOKIE_NAME];
+    if (cookies[SESSION_COOKIE_NAME]) return cookies[SESSION_COOKIE_NAME];
+    const hdr = String(req.headers["x-messenger-session"] || "").trim();
+    if (hdr) return hdr;
+    try {
+      const u = new URL(req.url || "/", "http://localhost");
+      const q = (u.searchParams.get("sid") || "").trim();
+      if (q) return q;
+    } catch {}
+    return "";
+  }
+
+  function getAuthUser(req) {
+    const sid = getSessionIdFromReq(req);
     if (!sid) return null;
     const uid = sessions.get(sid);
     if (!uid) return null;
@@ -1114,12 +1166,14 @@ export function createMessengerModule(options = {}) {
 
   function buildSessionCookie(sid, req) {
     const isHttps = req.headers["x-forwarded-proto"] === "https" || Boolean(req.socket && req.socket.encrypted);
-    return `${SESSION_COOKIE_NAME}=${encodeURIComponent(sid)}; Path=/messenger; HttpOnly; SameSite=Lax; Max-Age=${365 * 24 * 3600}${isHttps ? "; Secure" : ""}`;
+    const maxAgeSec = 400 * 24 * 3600;
+    const expiresUtc = new Date(Date.now() + maxAgeSec * 1000).toUTCString();
+    return `${SESSION_COOKIE_NAME}=${encodeURIComponent(sid)}; Path=/messenger; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}; Expires=${expiresUtc}${isHttps ? "; Secure" : ""}`;
   }
 
   function buildClearCookie(req) {
     const isHttps = req.headers["x-forwarded-proto"] === "https" || Boolean(req.socket && req.socket.encrypted);
-    return `${SESSION_COOKIE_NAME}=; Path=/messenger; HttpOnly; SameSite=Lax; Max-Age=0${isHttps ? "; Secure" : ""}`;
+    return `${SESSION_COOKIE_NAME}=; Path=/messenger; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT${isHttps ? "; Secure" : ""}`;
   }
 
   function sendJson(res, status, obj, headers, extraHeaders = {}) {
@@ -1250,7 +1304,7 @@ export function createMessengerModule(options = {}) {
       return true;
     }
 
-    // Auth API: Cadastro
+    // Auth API: Cadastro (por e-mail, com @usuario automático ou personalizado)
     if (pathname === "/messenger/api/register" && method === "POST") {
       let body;
       try {
@@ -1259,13 +1313,17 @@ export function createMessengerModule(options = {}) {
         sendJson(res, 400, { ok: false, error: "Dados inválidos ou foto muito grande." }, respHeaders);
         return true;
       }
-      const handle = normalizeHandle(body.handle);
+      const email = normalizeEmail(body.email);
       const name = String(body.name || "").trim().slice(0, 50);
       const bio = String(body.bio || "Disponível no Natal Chat").trim().slice(0, 120);
       const password = String(body.password || "");
 
-      if (handle.length < 3) {
-        sendJson(res, 400, { ok: false, error: "O @usuário precisa ter pelo menos 3 letras ou números." }, respHeaders);
+      if (!email) {
+        sendJson(res, 400, { ok: false, error: "Informe um endereço de e-mail válido." }, respHeaders);
+        return true;
+      }
+      if (userIdByEmail.has(email)) {
+        sendJson(res, 409, { ok: false, error: "Este e-mail já está cadastrado. Toque em Entrar." }, respHeaders);
         return true;
       }
       if (name.length < 2) {
@@ -1276,9 +1334,16 @@ export function createMessengerModule(options = {}) {
         sendJson(res, 400, { ok: false, error: "A senha deve ter entre 4 e 64 caracteres." }, respHeaders);
         return true;
       }
-      if (userIdByHandle.has(handle)) {
-        sendJson(res, 409, { ok: false, error: `O usuário @${handle} já está em uso. Escolha outro.` }, respHeaders);
-        return true;
+
+      const requestedHandle = normalizeHandle(body.handle);
+      let handle = requestedHandle;
+      if (handle.length >= 3) {
+        if (userIdByHandle.has(handle)) {
+          sendJson(res, 409, { ok: false, error: `O usuário @${handle} já está em uso. Escolha outro.` }, respHeaders);
+          return true;
+        }
+      } else {
+        handle = generateUniqueHandle(email || name, userIdByHandle);
       }
 
       const id = `u_${crypto.randomBytes(6).toString("hex")}`;
@@ -1287,6 +1352,7 @@ export function createMessengerModule(options = {}) {
 
       const user = {
         id,
+        email,
         handle,
         name,
         bio: bio || "Disponível no Natal Chat",
@@ -1303,18 +1369,19 @@ export function createMessengerModule(options = {}) {
       };
       users.set(id, user);
       userIdByHandle.set(handle, id);
+      userIdByEmail.set(email, id);
 
       const sid = crypto.randomBytes(24).toString("base64url");
       sessions.set(sid, id);
       persistState();
       broadcastToAllOnline("directory_update", { userId: id });
-      sendJson(res, 200, { ok: true, user: formatPublicUser(user) }, respHeaders, {
+      sendJson(res, 200, { ok: true, user: formatSelfUser(user), sessionToken: sid }, respHeaders, {
         "Set-Cookie": buildSessionCookie(sid, req),
       });
       return true;
     }
 
-    // Auth API: Login
+    // Auth API: Login (por e-mail, mantendo compatibilidade com @usuario antigo)
     if (pathname === "/messenger/api/login" && method === "POST") {
       let body;
       try {
@@ -1323,19 +1390,23 @@ export function createMessengerModule(options = {}) {
         sendJson(res, 400, { ok: false, error: "Dados inválidos." }, respHeaders);
         return true;
       }
-      const handle = normalizeHandle(body.handle);
+      const rawId = String(body.email || body.handle || "").trim();
       const password = String(body.password || "");
-      const uid = userIdByHandle.get(handle);
+      const email = normalizeEmail(rawId);
+      let uid = email ? userIdByEmail.get(email) : null;
+      if (!uid) {
+        uid = userIdByHandle.get(normalizeHandle(rawId)) || null;
+      }
       const user = uid ? users.get(uid) : null;
       if (!user || !verifyPassword(password, user.passHash)) {
-        sendJson(res, 401, { ok: false, error: "Usuário ou senha incorretos." }, respHeaders);
+        sendJson(res, 401, { ok: false, error: "E-mail ou senha incorretos." }, respHeaders);
         return true;
       }
       user.lastSeenAt = Date.now();
       const sid = crypto.randomBytes(24).toString("base64url");
       sessions.set(sid, user.id);
       persistState();
-      sendJson(res, 200, { ok: true, user: formatPublicUser(user) }, respHeaders, {
+      sendJson(res, 200, { ok: true, user: formatSelfUser(user), sessionToken: sid }, respHeaders, {
         "Set-Cookie": buildSessionCookie(sid, req),
       });
       return true;
@@ -1343,9 +1414,9 @@ export function createMessengerModule(options = {}) {
 
     // Auth API: Logout
     if (pathname === "/messenger/api/logout" && method === "POST") {
-      const cookies = parseCookies(req);
-      if (cookies[SESSION_COOKIE_NAME]) {
-        sessions.delete(cookies[SESSION_COOKIE_NAME]);
+      const sid = getSessionIdFromReq(req);
+      if (sid && sessions.has(sid)) {
+        sessions.delete(sid);
         persistState();
       }
       sendJson(res, 200, { ok: true }, respHeaders, { "Set-Cookie": buildClearCookie(req) });
@@ -1411,13 +1482,15 @@ export function createMessengerModule(options = {}) {
         .filter((u) => u.id !== me.id)
         .map(formatPublicUser)
         .sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || a.name.localeCompare(b.name));
+      const activeSid = getSessionIdFromReq(req);
       const vapid = getVapidKeys();
       sendJson(
         res,
         200,
         {
           ok: true,
-          me: formatPublicUser(me),
+          me: formatSelfUser(me),
+          sessionToken: activeSid,
           vapidPublicKey: vapid ? vapid.publicKey : "",
           pushActive: (me.pushSubs || []).length > 0,
           conversations: myConvs,
@@ -1426,7 +1499,8 @@ export function createMessengerModule(options = {}) {
           starredMessages: buildStarredListForUser(me),
           callHistory: buildCallHistoryForUser(me.id),
         },
-        respHeaders
+        respHeaders,
+        activeSid ? { "Set-Cookie": buildSessionCookie(activeSid, req) } : {}
       );
       return true;
     }
@@ -1442,6 +1516,22 @@ export function createMessengerModule(options = {}) {
       }
       const nextName = String(body.name || "").trim().slice(0, 50);
       const nextBio = String(body.bio || "").trim().slice(0, 120);
+      const rawEmail = String(body.email || "").trim();
+      if (rawEmail) {
+        const nextEmail = normalizeEmail(rawEmail);
+        if (!nextEmail) {
+          sendJson(res, 400, { ok: false, error: "Informe um e-mail válido." }, respHeaders);
+          return true;
+        }
+        const owner = userIdByEmail.get(nextEmail);
+        if (owner && owner !== me.id) {
+          sendJson(res, 409, { ok: false, error: "Este e-mail já está em uso por outra conta." }, respHeaders);
+          return true;
+        }
+        if (me.email && me.email !== nextEmail) userIdByEmail.delete(me.email);
+        me.email = nextEmail;
+        userIdByEmail.set(nextEmail, me.id);
+      }
       if (nextName.length >= 2) me.name = nextName;
       me.bio = nextBio || "Disponível no Natal Chat";
       if (body.removePhoto) {

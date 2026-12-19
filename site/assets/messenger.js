@@ -157,15 +157,63 @@
     });
   }
 
+  const STORAGE_SID_KEY = "natal_chat_sid_v1";
+  const STORAGE_EMAIL_KEY = "natal_chat_email_v1";
+
+  function getSavedSid() {
+    try {
+      return localStorage.getItem(STORAGE_SID_KEY) || "";
+    } catch {
+      return "";
+    }
+  }
+
+  function saveSid(sid) {
+    if (!sid) return;
+    try {
+      localStorage.setItem(STORAGE_SID_KEY, String(sid));
+    } catch {}
+  }
+
+  function clearSavedSid() {
+    try {
+      localStorage.removeItem(STORAGE_SID_KEY);
+    } catch {}
+  }
+
+  function getLastEmail() {
+    try {
+      return localStorage.getItem(STORAGE_EMAIL_KEY) || "";
+    } catch {
+      return "";
+    }
+  }
+
+  function saveLastEmail(email) {
+    if (!email) return;
+    try {
+      localStorage.setItem(STORAGE_EMAIL_KEY, String(email).trim().toLowerCase());
+    } catch {}
+  }
+
   async function apiJson(url, opts = {}) {
-    const res = await fetch(url, {
-      method: opts.method || "GET",
-      headers: opts.body ? { "Content-Type": "application/json; charset=utf-8" } : undefined,
-      body: opts.body ? JSON.stringify(opts.body) : undefined,
-      cache: "no-store",
-    });
-    const data = await res.json().catch(() => ({}));
-    return { ok: res.ok, status: res.status, data };
+    const headers = {};
+    if (opts.body) headers["Content-Type"] = "application/json; charset=utf-8";
+    const sid = getSavedSid();
+    if (sid) headers["X-Messenger-Session"] = sid;
+    try {
+      const res = await fetch(url, {
+        method: opts.method || "GET",
+        headers,
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      const data = await res.json().catch(() => ({}));
+      return { ok: res.ok, status: res.status, networkError: false, data };
+    } catch {
+      return { ok: false, status: 0, networkError: true, data: {} };
+    }
   }
 
   // ===== Audio & Notifications =====
@@ -379,19 +427,28 @@
     });
   }
 
+  const loginEmailInput = $("#login_email");
+  if (loginEmailInput && !loginEmailInput.value) {
+    const remembered = getLastEmail();
+    if (remembered) loginEmailInput.value = remembered;
+  }
+
   if (loginForm) {
     loginForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       if (authAlert) authAlert.hidden = true;
       const fd = new FormData(loginForm);
+      const email = String(fd.get("email") || "").trim();
       const res = await apiJson("/messenger/api/login", {
         method: "POST",
-        body: { handle: fd.get("handle"), password: fd.get("password") },
+        body: { email, password: fd.get("password") },
       });
       if (!res.ok || !res.data.ok) {
         showAuthError(res.data.error || "Não foi possível entrar.");
         return;
       }
+      if (res.data.sessionToken) saveSid(res.data.sessionToken);
+      if (email) saveLastEmail(email);
       await bootAuthenticated();
     });
   }
@@ -401,11 +458,12 @@
       ev.preventDefault();
       if (authAlert) authAlert.hidden = true;
       const fd = new FormData(regForm);
+      const email = String(fd.get("email") || "").trim();
       const res = await apiJson("/messenger/api/register", {
         method: "POST",
         body: {
           name: fd.get("name"),
-          handle: fd.get("handle"),
+          email,
           bio: fd.get("bio"),
           password: fd.get("password"),
           photoData: fd.get("photoData"),
@@ -415,6 +473,8 @@
         showAuthError(res.data.error || "Erro ao criar perfil.");
         return;
       }
+      if (res.data.sessionToken) saveSid(res.data.sessionToken);
+      if (email) saveLastEmail(email);
       await bootAuthenticated();
     });
   }
@@ -441,11 +501,13 @@
     const nameEl = $("[data-me-name]");
     if (nameEl) nameEl.textContent = state.me.name;
     const hEl = $("[data-me-handle]");
-    if (hEl) hEl.textContent = "@" + state.me.handle;
+    if (hEl) hEl.textContent = state.me.email || "@" + state.me.handle;
 
     // Profile drawer fields
     const pName = $("#prof_name");
     if (pName) pName.value = state.me.name;
+    const pEmail = $("#prof_email");
+    if (pEmail) pEmail.value = state.me.email || "";
     const pBio = $("#prof_bio");
     if (pBio) pBio.value = state.me.bio || "";
     const pHandle = $("[data-prof-handle]");
@@ -1031,11 +1093,17 @@
     const res = await apiJson("/messenger/api/me");
     if (!res.ok || !res.data.ok) {
       if (res.status === 401) {
+        clearSavedSid();
         if (authScreen) authScreen.hidden = false;
         if (waApp) waApp.hidden = true;
+        return false;
       }
-      return false;
+      if (connBanner) connBanner.hidden = false;
+      return "retry";
     }
+    if (connBanner) connBanner.hidden = true;
+    if (res.data.sessionToken) saveSid(res.data.sessionToken);
+    if (res.data.me && res.data.me.email) saveLastEmail(res.data.me.email);
     state.me = res.data.me;
     state.vapidPublicKey = res.data.vapidPublicKey || "";
     state.pushActive = Boolean(res.data.pushActive);
@@ -1223,6 +1291,7 @@
         method: "POST",
         body: {
           name: fd.get("name"),
+          email: fd.get("email"),
           bio: fd.get("bio"),
           photoData: fd.get("photoData"),
           removePhoto: fd.get("removePhoto") === "1",
@@ -1233,7 +1302,9 @@
         const rem = $("[data-prof-remove-check]");
         if (rem) rem.checked = false;
         await refreshMe();
-        showToast("Perfil salvo!", "Sua foto, nome e recado já foram atualizados.");
+        showToast("Perfil salvo!", "Sua foto, nome, e-mail e recado já foram atualizados.");
+      } else {
+        showToast("Erro ao salvar", res.data.error || "Não foi possível atualizar seu perfil.");
       }
     });
   }
@@ -1260,6 +1331,7 @@
   if (logoutBtn) {
     logoutBtn.addEventListener("click", async () => {
       await apiJson("/messenger/api/logout", { method: "POST", body: {} });
+      clearSavedSid();
       location.reload();
     });
   }
@@ -2231,7 +2303,9 @@
     if (state.sse) {
       try { state.sse.close(); } catch {}
     }
-    const es = new EventSource("/messenger/events");
+    const sid = getSavedSid();
+    const sseUrl = sid ? `/messenger/events?sid=${encodeURIComponent(sid)}` : "/messenger/events";
+    const es = new EventSource(sseUrl);
     state.sse = es;
 
     es.onopen = async () => {
@@ -2301,9 +2375,28 @@
   }
 
   // ===== Boot =====
+  let bootRetryTimer = null;
   async function bootAuthenticated() {
-    const ok = await refreshMe();
-    if (!ok) return;
+    const status = await refreshMe();
+    if (status === "retry") {
+      if (getSavedSid()) {
+        if (authScreen) authScreen.hidden = true;
+        if (waApp) waApp.hidden = false;
+        if (connBanner) connBanner.hidden = false;
+      }
+      if (!bootRetryTimer) {
+        bootRetryTimer = setTimeout(() => {
+          bootRetryTimer = null;
+          bootAuthenticated();
+        }, 2500);
+      }
+      return;
+    }
+    if (status !== true) return;
+    if (bootRetryTimer) {
+      clearTimeout(bootRetryTimer);
+      bootRetryTimer = null;
+    }
     if (authScreen) authScreen.hidden = true;
     if (waApp) waApp.hidden = false;
     connectSse();
