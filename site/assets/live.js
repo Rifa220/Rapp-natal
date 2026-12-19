@@ -161,13 +161,32 @@
   if (mode === "order-form") {
     const orderForm = document.querySelector("[data-order-form]");
     if (orderForm) {
+      const calcMode = orderForm.dataset.deliveryMode || "fixed";
       const baseDeliveryFee = Number.parseFloat(orderForm.dataset.deliveryFee || "0") || 0;
       const deliveryLabel = orderForm.dataset.deliveryLabel || "Taxa de entrega";
+      const deliveryBaseFee = Number.parseFloat(orderForm.dataset.deliveryBaseFee || "0") || 0;
+      const deliveryPerKm = Number.parseFloat(orderForm.dataset.deliveryPerKm || "0") || 0;
+      const deliveryFreeKm = Number.parseFloat(orderForm.dataset.deliveryFreeKm || "0") || 0;
+      const deliveryMaxKm = Number.parseFloat(orderForm.dataset.deliveryMaxKm || "0") || 0;
+      let parsedZones = [];
+      try {
+        parsedZones = JSON.parse(orderForm.dataset.deliveryZones || "[]");
+        if (!Array.isArray(parsedZones)) parsedZones = [];
+      } catch {
+        parsedZones = [];
+      }
       const freeShipMin = Number.parseFloat(orderForm.dataset.freeShipMin || "0") || 0;
       const minOrder = Number.parseFloat(orderForm.dataset.minOrder || "0") || 0;
       const couponUrl = orderForm.dataset.couponUrl || "";
 
       const itemEls = Array.from(orderForm.querySelectorAll("[data-cart-item]"));
+      const fulfillmentRadios = Array.from(orderForm.querySelectorAll("[data-fulfillment-radio]"));
+      const pickupBox = orderForm.querySelector("[data-pickup-box]");
+      const deliveryFields = orderForm.querySelector("[data-delivery-fields]");
+      const deliveryAddrEl = orderForm.querySelector("[data-delivery-address]");
+      const deliveryZoneEl = orderForm.querySelector("[data-delivery-zone]");
+      const deliveryKmEl = orderForm.querySelector("[data-delivery-km]");
+      const deliveryPreviewEl = orderForm.querySelector("[data-delivery-preview]");
       const countEl = orderForm.querySelector("[data-cart-items-count]");
       const breakdownEl = orderForm.querySelector("[data-cart-breakdown]");
       const totalEl = orderForm.querySelector("[data-cart-total]");
@@ -183,7 +202,112 @@
         return "R$ " + Number(val || 0).toFixed(2).replace(".", ",");
       }
 
+      function normKey(str) {
+        return String(str || "")
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .toLowerCase()
+          .replace(/\s+/g, " ")
+          .trim();
+      }
+
+      function getFulfillmentType() {
+        const checked = fulfillmentRadios.find(function (r) {
+          return r.checked;
+        });
+        return checked ? checked.value : "delivery";
+      }
+
+      function syncFulfillmentVisibility() {
+        const fType = getFulfillmentType();
+        const isPickup = fType === "pickup";
+        if (pickupBox) pickupBox.hidden = !isPickup;
+        if (deliveryFields) deliveryFields.hidden = isPickup;
+        if (deliveryAddrEl) deliveryAddrEl.required = !isPickup;
+        if (deliveryKmEl) deliveryKmEl.required = !isPickup && calcMode === "distance";
+      }
+
+      function calcLiveDelivery(subtotal) {
+        const fType = getFulfillmentType();
+        if (fType === "pickup") {
+          return { isPickup: true, fee: 0, baseFee: 0, freeReached: false, previewText: "", previewClass: "", blocked: false };
+        }
+
+        let computedBase = baseDeliveryFee;
+        let previewText = "";
+        let previewClass = "";
+        let blocked = false;
+
+        if (calcMode === "zones") {
+          const selLabel = deliveryZoneEl ? deliveryZoneEl.value : "";
+          let matched = selLabel
+            ? parsedZones.find(function (z) {
+                return normKey(z.label) === normKey(selLabel);
+              })
+            : null;
+          if (!matched && deliveryAddrEl && deliveryAddrEl.value.trim()) {
+            const addrNorm = normKey(deliveryAddrEl.value);
+            const addrDigits = addrNorm.replace(/[^0-9]/g, "");
+            matched =
+              parsedZones.find(function (z) {
+                return (z.keywords || []).some(function (kw) {
+                  const kwDigits = kw.replace(/[^0-9]/g, "");
+                  if (kwDigits.length >= 5 && kwDigits === kw.replace(/[-.\s]/g, "")) {
+                    return addrDigits.includes(kwDigits);
+                  }
+                  return addrNorm.includes(kw);
+                });
+              }) || null;
+          }
+          if (matched) {
+            computedBase = Number(matched.fee || 0);
+            previewText = "Região detectada: " + matched.label + " · " + deliveryLabel + " " + fmtBrl(computedBase);
+            previewClass = "ok";
+          } else {
+            computedBase = baseDeliveryFee;
+            previewText = deliveryLabel + " padrão: " + (computedBase > 0 ? fmtBrl(computedBase) : "Grátis");
+          }
+        } else if (calcMode === "distance") {
+          const raw = deliveryKmEl ? String(deliveryKmEl.value || "").trim().replace(",", ".") : "";
+          const km = raw === "" ? Number.NaN : Number.parseFloat(raw);
+          if (!Number.isFinite(km) || km < 0) {
+            computedBase = 0;
+            previewText = "Informe a distância em km acima para calcular automaticamente a taxa de entrega.";
+          } else if (deliveryMaxKm > 0 && km > deliveryMaxKm) {
+            computedBase = 0;
+            blocked = true;
+            previewText =
+              "Distância de " +
+              String(km).replace(".", ",") +
+              " km excede o limite máximo de " +
+              String(deliveryMaxKm).replace(".", ",") +
+              " km. Selecione Retirada no local (sem taxa).";
+            previewClass = "warn";
+          } else {
+            const extraKm = Math.max(0, km - deliveryFreeKm);
+            computedBase = Math.round((deliveryBaseFee + extraKm * deliveryPerKm) * 100) / 100;
+            previewText =
+              "Cálculo automático (" +
+              String(km).replace(".", ",") +
+              " km): " +
+              deliveryLabel +
+              " " +
+              fmtBrl(computedBase);
+            previewClass = "ok";
+          }
+        }
+
+        const freeReached = computedBase > 0 && freeShipMin > 0 && subtotal >= freeShipMin;
+        const fee = freeReached ? 0 : Math.round(Math.max(0, computedBase) * 100) / 100;
+        if (freeReached && previewText) {
+          previewText += " → Frete Grátis aplicado!";
+          previewClass = "ok";
+        }
+        return { isPickup: false, fee: fee, baseFee: computedBase, freeReached: freeReached, previewText: previewText, previewClass: previewClass, blocked: blocked };
+      }
+
       function recalcCart() {
+        syncFulfillmentVisibility();
         let totalQty = 0;
         let subtotal = 0;
         itemEls.forEach(function (card) {
@@ -206,9 +330,19 @@
           discount = Math.round(Math.max(0, discount) * 100) / 100;
         }
 
-        const freeShippingReached = baseDeliveryFee > 0 && freeShipMin > 0 && subtotal >= freeShipMin;
-        const deliveryFee = totalQty === 0 ? 0 : freeShippingReached ? 0 : baseDeliveryFee;
+        const deliv = calcLiveDelivery(subtotal);
+        const deliveryFee = totalQty === 0 ? 0 : deliv.fee;
         const total = Math.round(Math.max(0, subtotal - discount + deliveryFee) * 100) / 100;
+
+        if (deliveryPreviewEl) {
+          if (!deliv.isPickup && deliv.previewText) {
+            deliveryPreviewEl.textContent = deliv.previewText;
+            deliveryPreviewEl.className = "delivery-calc-preview" + (deliv.previewClass ? " " + deliv.previewClass : "");
+            deliveryPreviewEl.hidden = false;
+          } else {
+            deliveryPreviewEl.hidden = true;
+          }
+        }
 
         if (countEl) {
           countEl.textContent = totalQty === 1 ? "1 item selecionado" : totalQty + " itens selecionados";
@@ -219,8 +353,10 @@
           } else {
             const parts = ["Subtotal " + fmtBrl(subtotal)];
             if (discount > 0) parts.push("Cupom -" + fmtBrl(discount));
-            if (baseDeliveryFee > 0) {
-              parts.push(freeShippingReached ? deliveryLabel + ": Grátis!" : deliveryLabel + " +" + fmtBrl(deliveryFee));
+            if (deliv.isPickup) {
+              parts.push("Retirada: Grátis");
+            } else if (deliv.baseFee > 0) {
+              parts.push(deliv.freeReached ? deliveryLabel + ": Grátis!" : deliveryLabel + " +" + fmtBrl(deliveryFee));
             }
             breakdownEl.textContent = parts.join(" · ");
           }
@@ -233,12 +369,20 @@
             hintEl.textContent = "Pedido mínimo: " + fmtBrl(minOrder) + " (faltam " + fmtBrl(diff) + ")";
             hintEl.className = "muted-small live-cart-hint warn";
             hintEl.hidden = false;
-          } else if (baseDeliveryFee > 0 && freeShipMin > 0 && subtotal > 0 && subtotal < freeShipMin) {
+          } else if (deliv.isPickup) {
+            hintEl.textContent = "Retirada no local selecionada — nenhuma taxa de entrega será cobrada!";
+            hintEl.className = "muted-small live-cart-hint ok";
+            hintEl.hidden = false;
+          } else if (deliv.blocked) {
+            hintEl.textContent = deliv.previewText;
+            hintEl.className = "muted-small live-cart-hint warn";
+            hintEl.hidden = false;
+          } else if (deliv.baseFee > 0 && freeShipMin > 0 && subtotal > 0 && subtotal < freeShipMin) {
             const diffShip = Math.max(0, freeShipMin - subtotal);
             hintEl.textContent = "Faltam " + fmtBrl(diffShip) + " para ganhar Frete Grátis!";
             hintEl.className = "muted-small live-cart-hint";
             hintEl.hidden = false;
-          } else if (freeShippingReached) {
+          } else if (deliv.freeReached) {
             hintEl.textContent = "Frete Grátis liberado neste pedido!";
             hintEl.className = "muted-small live-cart-hint ok";
             hintEl.hidden = false;
@@ -248,7 +392,7 @@
         }
 
         if (submitBtn) {
-          submitBtn.disabled = totalQty === 0 || (minOrder > 0 && subtotal < minOrder);
+          submitBtn.disabled = totalQty === 0 || (minOrder > 0 && subtotal < minOrder) || deliv.blocked;
         }
       }
 
@@ -281,6 +425,12 @@
         const sel = card.querySelector("[data-cart-qty]");
         if (sel) sel.addEventListener("change", recalcCart);
       });
+      fulfillmentRadios.forEach(function (r) {
+        r.addEventListener("change", recalcCart);
+      });
+      if (deliveryZoneEl) deliveryZoneEl.addEventListener("change", recalcCart);
+      if (deliveryAddrEl) deliveryAddrEl.addEventListener("input", recalcCart);
+      if (deliveryKmEl) deliveryKmEl.addEventListener("input", recalcCart);
       if (couponApplyBtn) couponApplyBtn.addEventListener("click", checkCouponLive);
       if (couponInput) {
         couponInput.addEventListener("change", checkCouponLive);

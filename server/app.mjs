@@ -109,6 +109,15 @@ function loadSettings(settingsPath = SETTINGS_PATH) {
     adminProfilePhoto: "",
     storeOpen: true,
     closedMessage: "Estamos temporariamente fechados no momento. Voltamos em breve!",
+    allowDelivery: true,
+    allowPickup: true,
+    pickupAddress: "Retirada no local — combine o endereço e horário pelo chat do pedido.",
+    deliveryCalcMode: "fixed",
+    deliveryZonesText: "",
+    deliveryBaseFee: 5,
+    deliveryPerKm: 2,
+    deliveryFreeKm: 2,
+    deliveryMaxKm: 0,
     minOrderValue: 0,
     freeShippingMin: 0,
     deliveryFee: 0,
@@ -646,12 +655,18 @@ function buildOrderWhatsAppMessage(order) {
     order.discount > 0
       ? `Cupom (${order.couponCode}): -${order.discountFormatted}`
       : null,
-    order.deliveryFee > 0
-      ? `${order.deliveryFeeLabel}: ${order.deliveryFeeFormatted}`
-      : null,
+    order.fulfillmentType === "pickup"
+      ? `Recebimento: Retirada no local (sem taxa)`
+      : order.deliveryFee > 0
+        ? `${order.deliveryFeeLabel}${order.deliveryZone ? ` (${order.deliveryZone})` : order.deliveryKm > 0 ? ` (${order.deliveryKm} km)` : ""}: ${order.deliveryFeeFormatted}`
+        : order.freeShippingApplied
+          ? `${order.deliveryFeeLabel}: Grátis!`
+          : null,
     `*Total: ${order.totalFormatted}*`,
     `Pagamento: ${order.paymentMethodLabel || "Pix"}${order.cashChangeFor ? ` (troco para ${order.cashChangeFor})` : ""} — ${order.paymentStatus || "Pendente"}`,
-    `Endereço de entrega: ${order.deliveryAddress}`,
+    order.fulfillmentType === "pickup"
+      ? `Local de retirada: ${order.deliveryAddress}`
+      : `Endereço de entrega: ${order.deliveryAddress}`,
     order.notes ? `Observações: ${order.notes}` : null,
   ].filter(Boolean);
   return lines.join("\n");
@@ -689,9 +704,13 @@ function buildOrdersTxtReport(ordersList) {
       lines.push(`  - ${it.name}${it.variant ? ` (${it.variant})` : ""} × ${it.quantity} = ${it.lineTotalFormatted}`);
     }
     if (order.discount > 0) lines.push(`  Cupom ${order.couponCode}: -${order.discountFormatted}`);
-    if (order.deliveryFee > 0) lines.push(`  ${order.deliveryFeeLabel}: ${order.deliveryFeeFormatted}`);
+    if (order.fulfillmentType === "pickup") {
+      lines.push(`  Recebimento: Retirada no local (sem taxa)`);
+    } else if (order.deliveryFee > 0) {
+      lines.push(`  ${order.deliveryFeeLabel}: ${order.deliveryFeeFormatted}${order.deliverySummary ? ` (${order.deliverySummary})` : ""}`);
+    }
     lines.push(`  TOTAL: ${order.totalFormatted} (${order.paymentMethodLabel || "Pix"}${order.cashChangeFor ? `, troco p/ ${order.cashChangeFor}` : ""})`);
-    lines.push(`  Endereço: ${order.deliveryAddress}`);
+    lines.push(`  ${order.fulfillmentType === "pickup" ? "Retirada" : "Endereço"}: ${order.deliveryAddress}`);
     if (order.notes) lines.push(`  Obs.: ${order.notes}`);
     lines.push("----------------------------------------");
   }
@@ -722,9 +741,10 @@ function buildOrdersCsvReport(ordersList) {
     "Subtotal",
     "Cupom",
     "Desconto",
+    "Modalidade",
     "Entrega",
     "Total",
-    "Endereço",
+    "Endereço / Retirada",
     "Observações",
   ];
   const rows = [headers.map(escapeCsvCell).join(";")];
@@ -741,6 +761,7 @@ function buildOrdersCsvReport(ordersList) {
         formatDecimalInput(o.subtotal || 0),
         o.couponCode || "",
         formatDecimalInput(o.discount || 0),
+        o.fulfillmentType === "pickup" ? "Retirada no local" : o.deliverySummary || "Entrega",
         formatDecimalInput(o.deliveryFee || 0),
         formatDecimalInput(o.total || 0),
         o.deliveryAddress || "",
@@ -753,12 +774,167 @@ function buildOrdersCsvReport(ordersList) {
   return "\uFEFF" + rows.join("\r\n") + "\r\n";
 }
 
+function normalizeTextKey(raw) {
+  return String(raw || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function parseDeliveryZones(rawText) {
+  const lines = String(rawText || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(0, 60);
+  const zones = [];
+  for (const line of lines) {
+    const sepMatch = /^(.+?)\s*(?:=|:|-)\s*(?:R\$\s*)?([0-9]+(?:[.,][0-9]{1,2})?)\s*$/i.exec(line);
+    if (!sepMatch) continue;
+    const rawNames = sepMatch[1].trim();
+    const fee = Math.round(Number.parseFloat(sepMatch[2].replace(",", ".")) * 100) / 100;
+    if (!rawNames || !Number.isFinite(fee) || fee < 0) continue;
+    const parts = rawNames
+      .split(",")
+      .map((p) => p.trim())
+      .filter(Boolean);
+    const label = parts[0].slice(0, 48);
+    const keywords = parts
+      .map((p) => normalizeTextKey(p))
+      .filter((k) => k.length >= 2);
+    if (label && keywords.length > 0) {
+      zones.push({ label, keywords, fee });
+    }
+  }
+  return zones;
+}
+
+function getEnabledFulfillmentModes(settingsObj) {
+  const allowDelivery = settingsObj?.allowDelivery !== false;
+  const allowPickup = settingsObj?.allowPickup !== false;
+  const out = [];
+  if (allowDelivery) out.push("delivery");
+  if (allowPickup) out.push("pickup");
+  return out.length > 0 ? out : ["delivery"];
+}
+
+function computeDeliveryDetails({
+  subtotal = 0,
+  fulfillmentType = "delivery",
+  deliveryZone = "",
+  deliveryAddress = "",
+  deliveryKm = 0,
+  settingsObj = {},
+}) {
+  const enabledModes = getEnabledFulfillmentModes(settingsObj);
+  const modeType = enabledModes.includes(fulfillmentType) ? fulfillmentType : enabledModes[0];
+  if (modeType === "pickup") {
+    return {
+      fulfillmentType: "pickup",
+      fee: 0,
+      baseFeeBeforeFree: 0,
+      freeShippingApplied: false,
+      matchedZone: "",
+      km: 0,
+      summaryLabel: "Retirada no local (sem taxa)",
+      error: "",
+    };
+  }
+
+  const calcMode = ["fixed", "zones", "distance"].includes(settingsObj?.deliveryCalcMode)
+    ? settingsObj.deliveryCalcMode
+    : "fixed";
+  const fallbackFee = Math.max(0, Number(settingsObj?.deliveryFee || 0));
+  const freeMin = Math.max(0, Number(settingsObj?.freeShippingMin || 0));
+
+  let computedBase = fallbackFee;
+  let matchedZone = "";
+  let kmNum = 0;
+
+  if (calcMode === "zones") {
+    const zones = parseDeliveryZones(settingsObj?.deliveryZonesText || "");
+    const selKey = normalizeTextKey(deliveryZone);
+    let found = selKey ? zones.find((z) => normalizeTextKey(z.label) === selKey) : null;
+    if (!found && deliveryAddress) {
+      const addrNorm = normalizeTextKey(deliveryAddress);
+      const addrDigits = addrNorm.replace(/[^0-9]/g, "");
+      found =
+        zones.find((z) =>
+          z.keywords.some((kw) => {
+            const kwDigits = kw.replace(/[^0-9]/g, "");
+            if (kwDigits.length >= 5 && kwDigits === kw.replace(/[-.\s]/g, "")) {
+              return addrDigits.includes(kwDigits);
+            }
+            return addrNorm.includes(kw);
+          })
+        ) || null;
+    }
+    if (found) {
+      matchedZone = found.label;
+      computedBase = found.fee;
+    } else {
+      computedBase = fallbackFee;
+    }
+  } else if (calcMode === "distance") {
+    const rawKm = String(deliveryKm ?? "").trim().replace(",", ".");
+    kmNum = rawKm === "" ? Number.NaN : Number.parseFloat(rawKm);
+    if (!Number.isFinite(kmNum) || kmNum < 0 || kmNum > 500) {
+      return {
+        fulfillmentType: "delivery",
+        fee: 0,
+        baseFeeBeforeFree: 0,
+        freeShippingApplied: false,
+        matchedZone: "",
+        km: 0,
+        summaryLabel: "Entrega",
+        error: "Informe a distância estimada em km (ex.: 3,5) para calcular automaticamente a taxa de entrega.",
+      };
+    }
+    kmNum = Math.round(kmNum * 10) / 10;
+    const maxKm = Math.max(0, Number(settingsObj?.deliveryMaxKm || 0));
+    if (maxKm > 0 && kmNum > maxKm) {
+      return {
+        fulfillmentType: "delivery",
+        fee: 0,
+        baseFeeBeforeFree: 0,
+        freeShippingApplied: false,
+        matchedZone: "",
+        km: kmNum,
+        summaryLabel: "Entrega",
+        error: `A distância de ${kmNum} km ultrapassa o limite máximo de entrega (${maxKm} km).${enabledModes.includes("pickup") ? " Você pode escolher Retirada no local sem taxa." : ""}`,
+      };
+    }
+    const baseFee = Math.max(0, Number(settingsObj?.deliveryBaseFee || 0));
+    const freeKm = Math.max(0, Number(settingsObj?.deliveryFreeKm || 0));
+    const perKm = Math.max(0, Number(settingsObj?.deliveryPerKm || 0));
+    const extraKm = Math.max(0, kmNum - freeKm);
+    computedBase = Math.round((baseFee + extraKm * perKm) * 100) / 100;
+  }
+
+  const freeShippingApplied = computedBase > 0 && freeMin > 0 && subtotal >= freeMin;
+  const fee = freeShippingApplied ? 0 : Math.round(Math.max(0, computedBase) * 100) / 100;
+
+  let summaryLabel = "Entrega";
+  if (matchedZone) summaryLabel = `Entrega · ${matchedZone}`;
+  else if (calcMode === "distance") summaryLabel = `Entrega · ${String(kmNum).replace(".", ",")} km`;
+  if (freeShippingApplied) summaryLabel += " (Frete grátis)";
+
+  return {
+    fulfillmentType: "delivery",
+    fee,
+    baseFeeBeforeFree: computedBase,
+    freeShippingApplied,
+    matchedZone,
+    km: kmNum,
+    summaryLabel,
+    error: "",
+  };
+}
+
 function computeDeliveryFee(subtotal, settingsObj) {
-  const baseFee = Number(settingsObj?.deliveryFee || 0);
-  const freeMin = Number(settingsObj?.freeShippingMin || 0);
-  if (baseFee <= 0) return 0;
-  if (freeMin > 0 && subtotal >= freeMin) return 0;
-  return Math.round(baseFee * 100) / 100;
+  return computeDeliveryDetails({ subtotal, fulfillmentType: "delivery", settingsObj }).fee;
 }
 
 function renderOrderTrackingStepper(status) {
@@ -855,6 +1031,7 @@ function renderOrdersCardsHtml(adminToken, adminSession, filteredOrders, hasFilt
               <span class="badge ${statusBadgeClass(order.status)}">${escapeHtml(order.status)}</span>
               ${payBadge}
               ${order.linkLabel ? `<span class="badge badge-neutral">${escapeHtml(order.linkLabel)}</span>` : ""}
+              ${order.fulfillmentType === "pickup" ? `<span class="badge badge-blue">Retirada</span>` : ""}
               ${order.couponCode ? `<span class="badge badge-blue">Cupom ${escapeHtml(order.couponCode)}</span>` : ""}
             </div>
             <span class="muted-small">${escapeHtml(order.createdUtc)}</span>
@@ -871,14 +1048,22 @@ function renderOrdersCardsHtml(adminToken, adminSession, filteredOrders, hasFilt
             }
             <div>
               <dt>Total</dt>
-              <dd class="price">${escapeHtml(order.totalFormatted)}${order.deliveryFee > 0 ? ` (entrega ${escapeHtml(order.deliveryFeeFormatted)})` : order.freeShippingApplied ? " (Frete grátis)" : ""}</dd>
+              <dd class="price">${escapeHtml(order.totalFormatted)}${
+                order.fulfillmentType === "pickup"
+                  ? " (Retirada · sem taxa)"
+                  : order.deliveryFee > 0
+                    ? ` (entrega ${escapeHtml(order.deliveryFeeFormatted)}${order.deliveryZone ? ` · ${escapeHtml(order.deliveryZone)}` : order.deliveryKm > 0 ? ` · ${escapeHtml(String(order.deliveryKm).replace(".", ","))} km` : ""})`
+                    : order.freeShippingApplied
+                      ? " (Frete grátis)"
+                      : ""
+              }</dd>
             </div>
             <div>
               <dt>Pagamento</dt>
               <dd>${escapeHtml(order.paymentMethodLabel || "Pix")}${order.cashChangeFor ? ` (troco p/ ${escapeHtml(order.cashChangeFor)})` : ""}</dd>
             </div>
             <div>
-              <dt>Entrega</dt>
+              <dt>${order.fulfillmentType === "pickup" ? "Retirada" : "Entrega"}</dt>
               <dd>${escapeHtml(order.deliveryAddress)}</dd>
             </div>
             ${
@@ -2380,16 +2565,39 @@ function renderAdminConfigPage(
       <form class="order-form" method="POST" action="${escapeHtml(basePath)}/salvar-config">
         <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
 
-        <h2>Funcionamento da Loja e Regras de Entrega</h2>
+        <h2>Funcionamento da Loja, Retirada e Cálculo Automático de Entrega</h2>
         <div class="checkbox-row">
           <label class="check-pill">
             <input type="checkbox" name="store_open" value="1" ${settingsObj.storeOpen !== false ? "checked" : ""}>
             <span>Loja aberta para receber encomendas</span>
           </label>
+          <label class="check-pill">
+            <input type="checkbox" name="allow_delivery" value="1" ${settingsObj.allowDelivery !== false ? "checked" : ""}>
+            <span>Aceitar Entrega</span>
+          </label>
+          <label class="check-pill">
+            <input type="checkbox" name="allow_pickup" value="1" ${settingsObj.allowPickup !== false ? "checked" : ""}>
+            <span>Aceitar Retirada no local (taxa R$ 0,00)</span>
+          </label>
         </div>
+
         <div class="form-row">
           <label for="cfg_closed_msg">Mensagem exibida quando a loja estiver fechada</label>
           <input id="cfg_closed_msg" name="closed_message" type="text" maxlength="200" value="${escapeHtml(settingsObj.closedMessage || "Estamos temporariamente fechados no momento. Voltamos em breve!")}">
+        </div>
+
+        <div class="form-row">
+          <label for="cfg_pickup_addr">Endereço / instruções para Retirada no local (exibido quando o cliente escolher Retirada)</label>
+          <input id="cfg_pickup_addr" name="pickup_address" type="text" maxlength="220" value="${escapeHtml(settingsObj.pickupAddress || "Retirada no local — combine o endereço e horário pelo chat do pedido.")}" placeholder="Ex.: Rua das Flores, 123 - Centro · Horário: 09h às 20h">
+        </div>
+
+        <div class="form-row">
+          <label for="cfg_calc_mode">Modo de cálculo automático da taxa de entrega</label>
+          <select id="cfg_calc_mode" name="delivery_calc_mode">
+            <option value="fixed" ${(settingsObj.deliveryCalcMode || "fixed") === "fixed" ? "selected" : ""}>Taxa fixa (valor único para todas as entregas)</option>
+            <option value="zones" ${settingsObj.deliveryCalcMode === "zones" ? "selected" : ""}>Automático por Bairro / Região / CEP (tabela abaixo)</option>
+            <option value="distance" ${settingsObj.deliveryCalcMode === "distance" ? "selected" : ""}>Automático por Distância (km — taxa base + valor por km)</option>
+          </select>
         </div>
 
         <div class="inline-pair">
@@ -2398,8 +2606,36 @@ function renderAdminConfigPage(
             <input id="cfg_fee_label" name="delivery_fee_label" type="text" maxlength="40" value="${escapeHtml(settingsObj.deliveryFeeLabel)}" required>
           </div>
           <div class="form-row">
-            <label for="cfg_fee">Taxa de entrega (R$, 0 = grátis)</label>
+            <label for="cfg_fee">Taxa fixa / padrão (R$, 0 = grátis)</label>
             <input id="cfg_fee" name="delivery_fee" type="text" maxlength="15" value="${escapeHtml(formatDecimalInput(settingsObj.deliveryFee))}" required>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label for="cfg_zones">Tabela automática por Bairro / Região / CEP (usada no modo Bairro/CEP — 1 por linha: <code>Nome = valor</code>)</label>
+          <textarea id="cfg_zones" name="delivery_zones_text" rows="5" maxlength="3000" placeholder="Centro = 5,00&#10;Vila Nova, Jardim = 8,50&#10;Zona Sul = 12,00&#10;01000 = 6,00">${escapeHtml(settingsObj.deliveryZonesText || "")}</textarea>
+          <span class="muted-small">O cliente pode escolher na lista ou o sistema detecta automaticamente o bairro/CEP digitado no endereço. Se não estiver na tabela, aplica a taxa padrão acima.</span>
+        </div>
+
+        <div class="inline-pair">
+          <div class="form-row">
+            <label for="cfg_base_fee">Modo por km · Taxa base / saída (R$)</label>
+            <input id="cfg_base_fee" name="delivery_base_fee" type="text" maxlength="15" value="${escapeHtml(formatDecimalInput(settingsObj.deliveryBaseFee ?? 5))}">
+          </div>
+          <div class="form-row">
+            <label for="cfg_per_km">Modo por km · Valor por km adicional (R$)</label>
+            <input id="cfg_per_km" name="delivery_per_km" type="text" maxlength="15" value="${escapeHtml(formatDecimalInput(settingsObj.deliveryPerKm ?? 2))}">
+          </div>
+        </div>
+
+        <div class="inline-pair">
+          <div class="form-row">
+            <label for="cfg_free_km">Modo por km · Km inclusos na taxa base</label>
+            <input id="cfg_free_km" name="delivery_free_km" type="text" maxlength="10" value="${escapeHtml(String(settingsObj.deliveryFreeKm ?? 2).replace(".", ","))}">
+          </div>
+          <div class="form-row">
+            <label for="cfg_max_km">Modo por km · Limite máximo de km (0 = sem limite)</label>
+            <input id="cfg_max_km" name="delivery_max_km" type="text" maxlength="10" value="${escapeHtml(String(settingsObj.deliveryMaxKm ?? 0).replace(".", ","))}">
           </div>
         </div>
 
@@ -2526,6 +2762,76 @@ function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, er
   const deliveryFeeNum = Number(settings.deliveryFee || 0);
   const freeShipMinNum = Number(settings.freeShippingMin || 0);
   const minOrderNum = Number(settings.minOrderValue || 0);
+  const enabledFulfillment = getEnabledFulfillmentModes(settings);
+  const selectedFulfillment =
+    previous.fulfillmentType && enabledFulfillment.includes(previous.fulfillmentType)
+      ? previous.fulfillmentType
+      : enabledFulfillment[0];
+  const calcMode = ["fixed", "zones", "distance"].includes(settings.deliveryCalcMode)
+    ? settings.deliveryCalcMode
+    : "fixed";
+  const parsedZones = calcMode === "zones" ? parseDeliveryZones(settings.deliveryZonesText || "") : [];
+  const selectedZoneVal = previous.deliveryZone || "";
+  const deliveryKmVal = previous.deliveryKm ?? "";
+  const deliveryBaseFeeNum = Math.max(0, Number(settings.deliveryBaseFee ?? 5));
+  const deliveryPerKmNum = Math.max(0, Number(settings.deliveryPerKm ?? 2));
+  const deliveryFreeKmNum = Math.max(0, Number(settings.deliveryFreeKm ?? 2));
+  const deliveryMaxKmNum = Math.max(0, Number(settings.deliveryMaxKm ?? 0));
+  const pickupAddrText = settings.pickupAddress || "Retirada no local — combine o endereço e horário pelo chat do pedido.";
+
+  const fulfillmentOptionsHtml = enabledFulfillment
+    .map((key) => {
+      if (key === "pickup") {
+        return `<label class="payment-option">
+          <input type="radio" name="fulfillment_type" value="pickup" data-fulfillment-radio ${selectedFulfillment === "pickup" ? "checked" : ""} required>
+          <span>
+            <strong>🏪 Retirada no local</strong>
+            <span class="muted-small">Grátis · Sem taxa de entrega</span>
+          </span>
+        </label>`;
+      }
+      const deliveryDesc =
+        calcMode === "zones"
+          ? "Taxa calculada automaticamente por bairro / CEP"
+          : calcMode === "distance"
+            ? `Cálculo automático por km (base ${formatBrl(deliveryBaseFeeNum)} + ${formatBrl(deliveryPerKmNum)}/km)`
+            : deliveryFeeNum > 0
+              ? `${settings.deliveryFeeLabel || "Taxa de entrega"}: ${formatBrl(deliveryFeeNum)}`
+              : "Entrega grátis";
+      return `<label class="payment-option">
+        <input type="radio" name="fulfillment_type" value="delivery" data-fulfillment-radio ${selectedFulfillment === "delivery" ? "checked" : ""} required>
+        <span>
+          <strong>🚚 Entrega no endereço</strong>
+          <span class="muted-small">${escapeHtml(deliveryDesc)}</span>
+        </span>
+      </label>`;
+    })
+    .join("");
+
+  const zoneFieldHtml =
+    calcMode === "zones" && parsedZones.length > 0
+      ? `<div class="form-row">
+          <label for="delivery_zone">Bairro / Região (ou digite no endereço para detectar automático)</label>
+          <select id="delivery_zone" name="delivery_zone" data-delivery-zone>
+            <option value="">Detectar automaticamente pelo endereço (${deliveryFeeNum > 0 ? `padrão ${escapeHtml(formatBrl(deliveryFeeNum))}` : "grátis"})</option>
+            ${parsedZones
+              .map(
+                (z) =>
+                  `<option value="${escapeHtml(z.label)}" ${z.label === selectedZoneVal ? "selected" : ""}>${escapeHtml(z.label)} — ${escapeHtml(formatBrl(z.fee))}</option>`
+              )
+              .join("")}
+          </select>
+        </div>`
+      : "";
+
+  const kmFieldHtml =
+    calcMode === "distance"
+      ? `<div class="form-row">
+          <label for="delivery_km">Distância aproximada até seu endereço (em km)${deliveryMaxKmNum > 0 ? ` · máx. ${escapeHtml(String(deliveryMaxKmNum).replace(".", ","))} km` : ""}</label>
+          <input id="delivery_km" name="delivery_km" type="number" step="0.5" min="0" ${deliveryMaxKmNum > 0 ? `max="${escapeHtml(String(deliveryMaxKmNum))}"` : ""} value="${escapeHtml(String(deliveryKmVal))}" placeholder="Ex.: 3.5" data-delivery-km ${selectedFulfillment === "delivery" ? "required" : ""}>
+          <span class="muted-small">Taxa base ${escapeHtml(formatBrl(deliveryBaseFeeNum))}${deliveryFreeKmNum > 0 ? ` (inclui até ${escapeHtml(String(deliveryFreeKmNum).replace(".", ","))} km)` : ""} + ${escapeHtml(formatBrl(deliveryPerKmNum))} por km adicional.</span>
+        </div>`
+      : "";
 
   const paymentOptionsHtml = enabledPayments
     .map((key) => {
@@ -2620,11 +2926,18 @@ function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, er
 
   const rulesNotes = [];
   if (minOrderNum > 0) rulesNotes.push(`Pedido mínimo: <strong>${escapeHtml(formatBrl(minOrderNum))}</strong>`);
-  if (deliveryFeeNum > 0) {
-    if (freeShipMinNum > 0) {
-      rulesNotes.push(`${escapeHtml(settings.deliveryFeeLabel)}: <strong>${escapeHtml(formatBrl(deliveryFeeNum))}</strong> (grátis acima de <strong>${escapeHtml(formatBrl(freeShipMinNum))}</strong>)`);
-    } else {
-      rulesNotes.push(`${escapeHtml(settings.deliveryFeeLabel)}: <strong>${escapeHtml(formatBrl(deliveryFeeNum))}</strong>`);
+  if (enabledFulfillment.includes("pickup")) rulesNotes.push(`Retirada no local: <strong>Grátis (R$ 0,00)</strong>`);
+  if (enabledFulfillment.includes("delivery")) {
+    if (calcMode === "zones") {
+      rulesNotes.push(`Entrega: <strong>cálculo automático por bairro/CEP</strong>${freeShipMinNum > 0 ? ` (grátis acima de <strong>${escapeHtml(formatBrl(freeShipMinNum))}</strong>)` : ""}`);
+    } else if (calcMode === "distance") {
+      rulesNotes.push(`Entrega: <strong>cálculo automático por km</strong>${freeShipMinNum > 0 ? ` (grátis acima de <strong>${escapeHtml(formatBrl(freeShipMinNum))}</strong>)` : ""}`);
+    } else if (deliveryFeeNum > 0) {
+      if (freeShipMinNum > 0) {
+        rulesNotes.push(`${escapeHtml(settings.deliveryFeeLabel)}: <strong>${escapeHtml(formatBrl(deliveryFeeNum))}</strong> (grátis acima de <strong>${escapeHtml(formatBrl(freeShipMinNum))}</strong>)`);
+      } else {
+        rulesNotes.push(`${escapeHtml(settings.deliveryFeeLabel)}: <strong>${escapeHtml(formatBrl(deliveryFeeNum))}</strong>`);
+      }
     }
   }
   const deliveryNote = rulesNotes.length > 0 ? `<p class="fee-note">${rulesNotes.join(" · ")}</p>` : "";
@@ -2652,7 +2965,7 @@ function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, er
 
       ${errorBanner}
 
-      <form class="order-form" method="POST" action="${escapeHtml(entryPath)}" data-order-form data-delivery-fee="${escapeHtml(deliveryFeeNum.toFixed(2))}" data-delivery-label="${escapeHtml(settings.deliveryFeeLabel || "Taxa de entrega")}" data-free-ship-min="${escapeHtml(freeShipMinNum.toFixed(2))}" data-min-order="${escapeHtml(minOrderNum.toFixed(2))}" data-coupon-url="/pedido/${escapeHtml(token)}/cupom">
+      <form class="order-form" method="POST" action="${escapeHtml(entryPath)}" data-order-form data-delivery-mode="${escapeHtml(calcMode)}" data-delivery-fee="${escapeHtml(deliveryFeeNum.toFixed(2))}" data-delivery-label="${escapeHtml(settings.deliveryFeeLabel || "Taxa de entrega")}" data-delivery-base-fee="${escapeHtml(deliveryBaseFeeNum.toFixed(2))}" data-delivery-per-km="${escapeHtml(deliveryPerKmNum.toFixed(2))}" data-delivery-free-km="${escapeHtml(String(deliveryFreeKmNum))}" data-delivery-max-km="${escapeHtml(String(deliveryMaxKmNum))}" data-delivery-zones="${escapeHtml(JSON.stringify(parsedZones))}" data-free-ship-min="${escapeHtml(freeShipMinNum.toFixed(2))}" data-min-order="${escapeHtml(minOrderNum.toFixed(2))}" data-coupon-url="/pedido/${escapeHtml(token)}/cupom">
         <input type="hidden" name="csrf" value="${escapeHtml(session.csrf)}">
 
         <fieldset class="field-group">
@@ -2665,6 +2978,28 @@ function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, er
         ${couponFieldHtml}
 
         <fieldset class="field-group">
+          <legend>Como deseja receber seu pedido?</legend>
+          <div class="payment-grid">
+            ${fulfillmentOptionsHtml}
+          </div>
+        </fieldset>
+
+        <div class="pickup-info-box" data-pickup-box ${selectedFulfillment === "pickup" ? "" : "hidden"}>
+          <strong>🏪 Retirada no local — Taxa R$ 0,00</strong>
+          <span>${escapeHtml(pickupAddrText)}</span>
+        </div>
+
+        <div class="stack-list" data-delivery-fields ${selectedFulfillment === "pickup" ? "hidden" : ""}>
+          ${zoneFieldHtml}
+          ${kmFieldHtml}
+          <div class="form-row">
+            <label for="delivery_address">Endereço completo de entrega</label>
+            <textarea id="delivery_address" name="delivery_address" rows="3" minlength="5" maxlength="300" ${selectedFulfillment === "pickup" ? "" : "required"} placeholder="Rua, número, complemento, bairro, cidade, estado e CEP..." data-delivery-address>${escapeHtml(addressVal)}</textarea>
+          </div>
+          <div class="delivery-calc-preview" data-delivery-preview hidden></div>
+        </div>
+
+        <fieldset class="field-group">
           <legend>Forma de pagamento</legend>
           <div class="payment-grid">
             ${paymentOptionsHtml}
@@ -2672,11 +3007,6 @@ function renderOrderPage(token, session, catalog, settings, hasActiveCoupons, er
         </fieldset>
 
         ${cashChangeFieldHtml}
-
-        <div class="form-row">
-          <label for="delivery_address">Endereço completo de entrega</label>
-          <textarea id="delivery_address" name="delivery_address" rows="3" minlength="5" maxlength="300" required placeholder="Rua, número, complemento, bairro, cidade, estado e CEP...">${escapeHtml(addressVal)}</textarea>
-        </div>
 
         <div class="form-row">
           <label for="notes">Observações (opcional)</label>
@@ -2809,11 +3139,13 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
               : ""
           }
           ${
-            order.deliveryFee > 0
-              ? `<div><dt>${escapeHtml(order.deliveryFeeLabel)}</dt><dd>${escapeHtml(order.deliveryFeeFormatted)}</dd></div>`
-              : order.freeShippingApplied
-                ? `<div><dt>${escapeHtml(order.deliveryFeeLabel)}</dt><dd><strong>Grátis!</strong></dd></div>`
-                : ""
+            order.fulfillmentType === "pickup"
+              ? `<div><dt>Recebimento</dt><dd><strong>Retirada no local (sem taxa)</strong></dd></div>`
+              : order.deliveryFee > 0
+                ? `<div><dt>${escapeHtml(order.deliveryFeeLabel)}${order.deliveryZone ? ` (${escapeHtml(order.deliveryZone)})` : order.deliveryKm > 0 ? ` (${escapeHtml(String(order.deliveryKm).replace(".", ","))} km)` : ""}</dt><dd>${escapeHtml(order.deliveryFeeFormatted)}</dd></div>`
+                : order.freeShippingApplied
+                  ? `<div><dt>${escapeHtml(order.deliveryFeeLabel)}</dt><dd><strong>Grátis!</strong></dd></div>`
+                  : ""
           }
           <div>
             <dt>Total</dt>
@@ -2824,7 +3156,7 @@ function renderOrderConfirmedPage(order, settingsObj = null) {
             <dd data-receipt-payment>${escapeHtml(order.paymentMethodLabel || "Pix")}${order.cashChangeFor ? ` (troco p/ ${escapeHtml(order.cashChangeFor)})` : ""} · <strong>${escapeHtml(order.paymentStatus || "Pendente")}</strong></dd>
           </div>
           <div>
-            <dt>Entrega</dt>
+            <dt>${order.fulfillmentType === "pickup" ? "Local de retirada" : "Entrega"}</dt>
             <dd>${escapeHtml(order.deliveryAddress)}</dd>
           </div>
           ${
@@ -4021,7 +4353,17 @@ export function createAppServer(options = {}) {
     return session;
   }
 
-  async function saveOrderInRam(orderItems, couponRecord, paymentMethod, cashChangeFor, deliveryAddress, notes, linkLabel, publicOrigin) {
+  async function saveOrderInRam(
+    orderItems,
+    couponRecord,
+    paymentMethod,
+    cashChangeFor,
+    deliveryAddress,
+    notes,
+    linkLabel,
+    publicOrigin,
+    deliveryInfo = {}
+  ) {
     purgeAllExpired();
     if (storedOrders.size >= MAX_STORED_ORDERS) {
       const oldestKey = storedOrders.keys().next().value;
@@ -4045,9 +4387,16 @@ export function createAppServer(options = {}) {
       persistCoupons();
     }
 
-    const baseDeliveryFee = Number(settings.deliveryFee || 0);
-    const deliveryFee = computeDeliveryFee(subtotal, settings);
-    const freeShippingApplied = baseDeliveryFee > 0 && deliveryFee === 0;
+    const calc = computeDeliveryDetails({
+      subtotal,
+      fulfillmentType: deliveryInfo.fulfillmentType || "delivery",
+      deliveryZone: deliveryInfo.deliveryZone || "",
+      deliveryAddress,
+      deliveryKm: deliveryInfo.deliveryKm ?? 0,
+      settingsObj: settings,
+    });
+    const deliveryFee = calc.fee;
+    const freeShippingApplied = calc.freeShippingApplied;
     const total = Math.round(Math.max(0, subtotal - discount + deliveryFee) * 100) / 100;
 
     const code = `PED-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
@@ -4117,6 +4466,10 @@ export function createAppServer(options = {}) {
       discountFormatted: formatBrl(discount),
       deliveryFee,
       freeShippingApplied,
+      fulfillmentType: calc.fulfillmentType,
+      deliveryZone: calc.matchedZone || "",
+      deliveryKm: calc.km || 0,
+      deliverySummary: calc.summaryLabel,
       deliveryFeeLabel: settings.deliveryFeeLabel || "Taxa de entrega",
       deliveryFeeFormatted: formatBrl(deliveryFee),
       total,
@@ -4877,6 +5230,11 @@ export function createAppServer(options = {}) {
           return;
         }
 
+        const enabledFulfillment = getEnabledFulfillmentModes(appSettings);
+        const rawFulfillment = (params.get("fulfillment_type") || "").trim();
+        const fulfillmentType = enabledFulfillment.includes(rawFulfillment) ? rawFulfillment : enabledFulfillment[0];
+        const deliveryZone = (params.get("delivery_zone") || "").trim().slice(0, 60);
+        const deliveryKmRaw = (params.get("delivery_km") || "").trim().slice(0, 12);
         const deliveryAddress = (params.get("delivery_address") || "").trim();
         const notes = (params.get("notes") || "").trim().slice(0, 200);
         const couponInput = normalizeCouponCode(params.get("coupon_code") || "");
@@ -4949,7 +5307,18 @@ export function createAppServer(options = {}) {
           }
         }
 
-        const previous = { quantities, variants, deliveryAddress, notes, couponCode: couponInput, paymentMethod, cashChangeFor };
+        const previous = {
+          quantities,
+          variants,
+          fulfillmentType,
+          deliveryZone,
+          deliveryKm: deliveryKmRaw,
+          deliveryAddress,
+          notes,
+          couponCode: couponInput,
+          paymentMethod,
+          cashChangeFor,
+        };
 
         if (selectedOrderItems.length === 0) {
           sendHtml(
@@ -5015,7 +5384,7 @@ export function createAppServer(options = {}) {
           matchedCoupon = found;
         }
 
-        if (deliveryAddress.length < 5 || deliveryAddress.length > 300) {
+        if (fulfillmentType === "delivery" && (deliveryAddress.length < 5 || deliveryAddress.length > 300)) {
           sendHtml(
             res,
             400,
@@ -5034,6 +5403,38 @@ export function createAppServer(options = {}) {
           return;
         }
 
+        const deliveryValidation = computeDeliveryDetails({
+          subtotal: subtotalCheck,
+          fulfillmentType,
+          deliveryZone,
+          deliveryAddress,
+          deliveryKm: deliveryKmRaw,
+          settingsObj: appSettings,
+        });
+        if (deliveryValidation.error) {
+          sendHtml(
+            res,
+            400,
+            renderOrderPage(
+              token,
+              freshSession,
+              catalogItems,
+              appSettings,
+              hasAnyAvailableCoupon(),
+              deliveryValidation.error,
+              previous
+            ),
+            "GET",
+            respHeaders
+          );
+          return;
+        }
+
+        const finalDeliveryAddress =
+          fulfillmentType === "pickup"
+            ? appSettings.pickupAddress || "Retirada no local"
+            : deliveryAddress;
+
         const linkLabel = freshSession.label;
         const publicOrigin = getPublicOrigin(req, server.address()?.port || PORT, publicUrlOverride);
         deleteLink(token);
@@ -5043,10 +5444,15 @@ export function createAppServer(options = {}) {
           matchedCoupon,
           paymentMethod,
           cashChangeFor,
-          deliveryAddress,
+          finalDeliveryAddress,
           notes,
           linkLabel,
-          publicOrigin
+          publicOrigin,
+          {
+            fulfillmentType,
+            deliveryZone,
+            deliveryKm: deliveryKmRaw,
+          }
         );
         sendHtml(res, 200, renderOrderConfirmedPage(order, appSettings), "GET", respHeaders);
         return;
@@ -6111,6 +6517,20 @@ export function createAppServer(options = {}) {
 
         if (action === "salvar-config") {
           const storeOpen = params.get("store_open") === "1";
+          const allowDelivery = params.get("allow_delivery") === "1";
+          const allowPickup = params.get("allow_pickup") === "1";
+          const pickupAddress =
+            (params.get("pickup_address") || "").trim().slice(0, 220) ||
+            "Retirada no local — combine o endereço e horário pelo chat do pedido.";
+          const rawCalcMode = (params.get("delivery_calc_mode") || "fixed").trim();
+          const deliveryCalcMode = ["fixed", "zones", "distance"].includes(rawCalcMode) ? rawCalcMode : "fixed";
+          const deliveryZonesText = (params.get("delivery_zones_text") || "").trim().slice(0, 3000);
+          const deliveryBaseFee = parseMoneyInput(params.get("delivery_base_fee") ?? "0");
+          const deliveryPerKm = parseMoneyInput(params.get("delivery_per_km") ?? "0");
+          const deliveryFreeKmRaw = String(params.get("delivery_free_km") ?? "0").trim().replace(",", ".");
+          const deliveryMaxKmRaw = String(params.get("delivery_max_km") ?? "0").trim().replace(",", ".");
+          const deliveryFreeKm = deliveryFreeKmRaw === "" ? 0 : Number.parseFloat(deliveryFreeKmRaw);
+          const deliveryMaxKm = deliveryMaxKmRaw === "" ? 0 : Number.parseFloat(deliveryMaxKmRaw);
           const closedMessage =
             (params.get("closed_message") || "").trim().slice(0, 200) ||
             "Estamos temporariamente fechados no momento. Voltamos em breve!";
@@ -6131,11 +6551,22 @@ export function createAppServer(options = {}) {
             Number.isNaN(deliveryFee) ||
             Number.isNaN(minOrderValue) ||
             Number.isNaN(freeShippingMin) ||
+            Number.isNaN(deliveryBaseFee) ||
+            Number.isNaN(deliveryPerKm) ||
+            !Number.isFinite(deliveryFreeKm) ||
+            deliveryFreeKm < 0 ||
+            !Number.isFinite(deliveryMaxKm) ||
+            deliveryMaxKm < 0 ||
             defaultInviteTemplate.length < 5
           ) {
             adminSession.flash = {
               type: "error",
-              message: "Informe valores numéricos válidos (0 ou maior) para taxa, pedido mínimo e frete grátis.",
+              message: "Informe valores numéricos válidos (0 ou maior) para taxas, distância (km), pedido mínimo e frete grátis.",
+            };
+          } else if (!allowDelivery && !allowPickup) {
+            adminSession.flash = {
+              type: "error",
+              message: "Mantenha pelo menos uma modalidade ativada (Entrega ou Retirada no local).",
             };
           } else if (!acceptPix && !acceptCardOnDelivery && !acceptCashOnDelivery) {
             adminSession.flash = { type: "error", message: "Mantenha pelo menos uma forma de pagamento ativada." };
@@ -6143,6 +6574,15 @@ export function createAppServer(options = {}) {
             appSettings = {
               ...appSettings,
               storeOpen,
+              allowDelivery,
+              allowPickup,
+              pickupAddress,
+              deliveryCalcMode,
+              deliveryZonesText,
+              deliveryBaseFee,
+              deliveryPerKm,
+              deliveryFreeKm: Math.round(deliveryFreeKm * 10) / 10,
+              deliveryMaxKm: Math.round(deliveryMaxKm * 10) / 10,
               closedMessage,
               deliveryFee,
               deliveryFeeLabel: feeLabel,
@@ -6158,7 +6598,7 @@ export function createAppServer(options = {}) {
               defaultInviteTemplate,
             };
             persistSettings();
-            adminSession.flash = { type: "ok", message: "Configurações da loja, entrega, pagamento e convite salvas!" };
+            adminSession.flash = { type: "ok", message: "Configurações de loja, retirada, cálculo automático de entrega e pagamento salvas!" };
           }
           res.writeHead(303, { ...respHeaders, Location: `/admin/${adminToken}/config` });
           res.end();

@@ -275,6 +275,9 @@ function renderMessengerHtml(inviteCode = "") {
       <!-- Aba Status 24h -->
       <div class="wa-side-pane" data-pane="status" hidden>
         <div class="wa-status-pane">
+          <div class="wa-status-hero-bar">
+            <button class="wa-btn wa-btn-primary wa-btn-lg wa-btn-full" type="button" data-open-status-composer>➕ Publicar novo Status (24h)</button>
+          </div>
           <button class="wa-status-add-row" type="button" data-open-status-composer>
             <span class="wa-avatar-circle wa-status-ring-add"><span>+</span></span>
             <span class="wa-conv-info">
@@ -493,8 +496,8 @@ function renderMessengerHtml(inviteCode = "") {
   <div class="wa-modal-backdrop" data-forward-modal hidden>
     <div class="wa-modal-card">
       <header class="wa-modal-head">
-        <h3>↪️ Encaminhar mensagem para...</h3>
-        <button class="wa-icon-btn" type="button" data-close-modal="forward">×</button>
+        <h3>↪️ Encaminhar mensagem</h3>
+        <button class="wa-btn wa-btn-close-pill" type="button" data-close-modal="forward">✕ Fechar</button>
       </header>
       <div class="wa-forward-list" data-forward-list></div>
     </div>
@@ -505,7 +508,7 @@ function renderMessengerHtml(inviteCode = "") {
     <div class="wa-modal-card">
       <header class="wa-modal-head">
         <h3>Criar novo grupo</h3>
-        <button class="wa-icon-btn" type="button" data-close-modal="group">×</button>
+        <button class="wa-btn wa-btn-close-pill" type="button" data-close-modal="group">✕ Fechar</button>
       </header>
       <form class="wa-form" data-group-form>
         <div class="wa-reg-avatar-pick">
@@ -541,7 +544,7 @@ function renderMessengerHtml(inviteCode = "") {
     <div class="wa-modal-card">
       <header class="wa-modal-head">
         <h3>Novo Status (24h)</h3>
-        <button class="wa-icon-btn" type="button" data-close-modal="status">×</button>
+        <button class="wa-btn wa-btn-close-pill" type="button" data-close-modal="status">✕ Fechar</button>
       </header>
       <form class="wa-form" data-status-form>
         <input type="hidden" name="imageData" value="" data-status-photo-input>
@@ -578,20 +581,21 @@ function renderMessengerHtml(inviteCode = "") {
           <span class="wa-muted-xs" data-sv-time>Agora</span>
         </div>
       </div>
-      <button class="wa-icon-btn" type="button" data-sv-close>×</button>
+      <button class="wa-btn wa-btn-close-pill" type="button" data-sv-close>✕ Fechar</button>
     </div>
     <div class="wa-status-viewer-stage" data-sv-stage>
       <img class="wa-sv-img" data-sv-img src="" alt="" hidden>
       <p class="wa-sv-text" data-sv-text></p>
     </div>
     <div class="wa-status-viewer-foot">
-      <span data-sv-views>👁 0 visualizações</span>
+      <span class="wa-sv-views-pill" data-sv-views>👁 0 visualizações</span>
+      <button class="wa-btn wa-btn-primary wa-btn-lg" type="button" data-sv-close>✕ Fechar Status</button>
     </div>
   </div>
 
   <!-- Lightbox de Foto em Tela Cheia -->
   <div class="wa-lightbox" data-lightbox hidden>
-    <button class="wa-lightbox-close" type="button" data-lightbox-close>×</button>
+    <button class="wa-lightbox-close" type="button" data-lightbox-close>✕ Fechar</button>
     <img class="wa-lightbox-img" data-lightbox-img src="" alt="Foto ampliada">
   </div>
 

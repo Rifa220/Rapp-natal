@@ -1387,8 +1387,11 @@
       } catch {}
     });
   }
-  const openStBtn = $("[data-open-status-composer]");
-  if (openStBtn) openStBtn.addEventListener("click", () => (statusModal.hidden = false));
+  $$("[data-open-status-composer]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (statusModal) statusModal.hidden = false;
+    });
+  });
   const closeStBtn = $('[data-close-modal="status"]');
   if (closeStBtn) closeStBtn.addEventListener("click", () => (statusModal.hidden = true));
 
@@ -1423,6 +1426,8 @@
       if (svAv) svAv.innerHTML = renderAvatarInner(st.author.name, st.author.avatarUrl);
       const svName = $("[data-sv-name]");
       if (svName) svName.textContent = st.author.name;
+      const svTime = $("[data-sv-time]");
+      if (svTime) svTime.textContent = formatCallDateTime(st.createdAt) || "Agora";
       const svStage = $("[data-sv-stage]");
       if (svStage) svStage.className = "wa-status-viewer-stage bg-" + (st.bg || "emerald");
       const svImg = $("[data-sv-img]");
@@ -1443,8 +1448,11 @@
       if (r.ok && svViews) svViews.textContent = `👁 ${r.data.viewsCount} visualizações`;
     });
   }
-  const svClose = $("[data-sv-close]");
-  if (svClose) svClose.addEventListener("click", () => (statusViewer.hidden = true));
+  $$("[data-sv-close]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (statusViewer) statusViewer.hidden = true;
+    });
+  });
 
   // ===== Active Chat Actions (Reply, Edit, Delete, React, Lightbox, Pin, Search, Info) =====
   function updateReplyPreview() {
