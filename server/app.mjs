@@ -60,7 +60,7 @@ const QUICK_REPLIES = [
 
 const PRIVACY_HEADERS = {
   "Content-Security-Policy":
-    "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none';",
+    "default-src 'none'; style-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none';",
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
@@ -450,6 +450,7 @@ function renderLayout(title, bodyHtml, options = {}) {
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#090b0f">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="App Natal">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -535,8 +536,18 @@ function renderAdminLoginPage(errorMsg = "", showLoader = false) {
         </div>
         <button class="button primary full" type="submit">Entrar no painel</button>
       </form>
+      <div class="pwa-login-box" data-pwa-card data-pwa-hide-installed hidden>
+        <div class="pwa-card-head">
+          <strong>Instalar App Natal</strong>
+          <span class="badge" data-pwa-status>App Universal</span>
+        </div>
+        <p class="muted-small" data-pwa-guide>
+          Instale como aplicativo no Android, iPhone, Windows, Mac ou Linux para abrir direto sem barra do navegador.
+        </p>
+        <button class="button sm primary full" type="button" data-pwa-install hidden>Instalar App Natal agora</button>
+      </div>
     </section>`,
-    { headerLabel: "App Natal", centered: true }
+    { headerLabel: "App Natal", centered: true, liveConfig: { "live-mode": "pwa" } }
   );
 }
 
@@ -672,6 +683,7 @@ function renderAdminShell(adminToken, adminSession, activeTab, counts, contentHt
 
   const headerRight = `
     <span class="badge"><span class="status-dot" aria-hidden="true"></span>Tempo real</span>
+    <button class="button sm primary pwa-install-btn" type="button" data-pwa-install hidden>Instalar App</button>
     <a class="button sm" href="${escapeHtml(currentHref)}">Atualizar</a>
     <form method="POST" action="${escapeHtml(basePath)}/sair">
       <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
@@ -1759,6 +1771,31 @@ function renderAdminConfigPage(
       </p>
 
       ${mpStatusCard}
+
+      <div class="pwa-card" data-pwa-card>
+        <div class="pwa-card-head">
+          <div>
+            <strong>Instalar App Natal em qualquer sistema</strong>
+            <div class="muted-small">Funciona como aplicativo nativo no Android, iPhone/iPad, Windows, macOS e Linux — sempre atualizado automaticamente.</div>
+          </div>
+          <span class="badge" data-pwa-status>Verificando aparelho...</span>
+        </div>
+        <p class="muted-small pwa-guide-text" data-pwa-guide>
+          No Android, Windows, Mac ou Linux (Chrome/Edge), clique no botão abaixo para instalar com 1 clique. No iPhone/iPad (Safari), toque em Compartilhar → Adicionar à Tela de Início.
+        </p>
+        <div class="pwa-actions">
+          <button class="button sm primary" type="button" data-pwa-install hidden>Instalar App Natal agora</button>
+        </div>
+        <details class="pwa-details">
+          <summary>Ver passo a passo por sistema operacional</summary>
+          <ul class="pwa-os-list">
+            <li><strong>Android (Chrome / Edge / Samsung Internet):</strong> clique em <em>Instalar App Natal agora</em> ou abra o menu <code>⋮</code> → <em>Instalar aplicativo</em>.</li>
+            <li><strong>iPhone / iPad (Safari):</strong> abra <code>/admin</code> no Safari, toque em <strong>Compartilhar</strong> (ícone da seta para cima) → <strong>Adicionar à Tela de Início</strong> → <strong>Adicionar</strong>.</li>
+            <li><strong>Windows / Linux (Chrome / Edge / Brave):</strong> clique em <em>Instalar App Natal agora</em> ou no ícone de instalar na barra de endereço.</li>
+            <li><strong>macOS (Chrome / Edge / Safari):</strong> clique em <em>Instalar App Natal agora</em> (Chrome/Edge) ou no Safari em <strong>Arquivo → Adicionar ao Dock</strong>.</li>
+          </ul>
+        </details>
+      </div>
 
       <form class="order-form" method="POST" action="${escapeHtml(basePath)}/salvar-config">
         <input type="hidden" name="csrf" value="${escapeHtml(adminSession.csrf)}">
@@ -2893,6 +2930,26 @@ export function createAppServer(options = {}) {
         "Content-Length": "2",
       });
       res.end(method === "HEAD" ? undefined : "ok");
+      return;
+    }
+
+    // Service Worker PWA na raiz (escopo /): GET /sw.js
+    if ((method === "GET" || method === "HEAD") && pathname === "/sw.js") {
+      const swPath = path.join(SITE_DIR, "sw.js");
+      if (!fs.existsSync(swPath)) {
+        res.writeHead(404, respHeaders);
+        res.end();
+        return;
+      }
+      const swBody = fs.readFileSync(swPath);
+      res.writeHead(200, {
+        ...respHeaders,
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Service-Worker-Allowed": "/",
+        "Cache-Control": "no-cache, must-revalidate",
+        "Content-Length": String(swBody.length),
+      });
+      res.end(method === "HEAD" ? undefined : swBody);
       return;
     }
 

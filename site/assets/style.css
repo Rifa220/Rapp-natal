@@ -1905,3 +1905,63 @@ h2 {
 .mp-test-form {
   margin-top: 0.7rem;
 }
+
+.pwa-card,
+.pwa-login-box {
+  margin: 1rem 0 1.25rem;
+  padding: 1rem 1.1rem;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+}
+
+.pwa-login-box {
+  margin: 1.25rem 0 0;
+  text-align: left;
+}
+
+.pwa-login-box[hidden],
+.pwa-install-btn[hidden] {
+  display: none;
+}
+
+.pwa-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.pwa-guide-text {
+  margin: 0.6rem 0 0.75rem;
+  line-height: 1.45;
+}
+
+.pwa-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.pwa-details {
+  margin-top: 0.75rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}
+
+.pwa-details summary {
+  cursor: pointer;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.pwa-os-list {
+  margin: 0.6rem 0 0;
+  padding-left: 1.15rem;
+  display: grid;
+  gap: 0.45rem;
+  line-height: 1.45;
+}

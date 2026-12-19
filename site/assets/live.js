@@ -7,6 +7,129 @@
   const mode = body.dataset.liveMode || "";
   const endpoint = body.dataset.liveEndpoint || "";
 
+  // PWA Universal (Service Worker + botão nativo de instalação apenas nas telas Admin)
+  if (mode === "pwa" || mode === "admin") {
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function () {});
+    }
+
+    const installBtns = Array.from(document.querySelectorAll("[data-pwa-install]"));
+    const pwaCards = Array.from(document.querySelectorAll("[data-pwa-card]"));
+    const statusEls = Array.from(document.querySelectorAll("[data-pwa-status]"));
+    const guideEls = Array.from(document.querySelectorAll("[data-pwa-guide]"));
+
+    const ua = navigator.userAgent || "";
+    const isIos = /iPad|iPhone|iPod/i.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    const isAndroid = /Android/i.test(ua);
+    const isMacSafari = /Macintosh/i.test(ua) && /Safari/i.test(ua) && !/Chrome|Chromium|Edg|OPR|Firefox/i.test(ua);
+    const isStandalone =
+      Boolean(window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) ||
+      window.navigator.standalone === true;
+
+    let deferredPrompt = null;
+
+    function setPwaTexts(statusText, guideText) {
+      statusEls.forEach(function (el) {
+        el.textContent = statusText;
+      });
+      if (guideText) {
+        guideEls.forEach(function (el) {
+          el.textContent = guideText;
+        });
+      }
+    }
+
+    function setInstallButtonsVisible(visible) {
+      installBtns.forEach(function (btn) {
+        btn.hidden = !visible;
+      });
+    }
+
+    function applyInstalledState() {
+      setInstallButtonsVisible(false);
+      setPwaTexts(
+        "App instalado",
+        "Você já está usando o App Natal como aplicativo instalado neste dispositivo."
+      );
+      pwaCards.forEach(function (card) {
+        if (card.hasAttribute("data-pwa-hide-installed")) {
+          card.hidden = true;
+        }
+      });
+    }
+
+    if (isStandalone) {
+      applyInstalledState();
+    } else if (isIos) {
+      pwaCards.forEach(function (c) {
+        c.hidden = false;
+      });
+      setPwaTexts(
+        "iPhone / iPad",
+        "No Safari, toque em Compartilhar (seta para cima) → Adicionar à Tela de Início → Adicionar."
+      );
+    } else if (isMacSafari) {
+      pwaCards.forEach(function (c) {
+        c.hidden = false;
+      });
+      setPwaTexts(
+        "macOS Safari",
+        "No menu superior do Safari, clique em Arquivo → Adicionar ao Dock para instalar o App Natal."
+      );
+    } else {
+      pwaCards.forEach(function (c) {
+        c.hidden = false;
+      });
+      setPwaTexts(
+        isAndroid ? "Android" : "Pronto para instalar",
+        isAndroid
+          ? "Toque em Instalar App Natal agora (ou no menu ⋮ do navegador → Instalar aplicativo)."
+          : "Clique em Instalar App Natal agora (ou no ícone de instalar na barra de endereço do navegador)."
+      );
+    }
+
+    window.addEventListener("beforeinstallprompt", function (event) {
+      event.preventDefault();
+      deferredPrompt = event;
+      if (!isStandalone) {
+        pwaCards.forEach(function (c) {
+          c.hidden = false;
+        });
+        setInstallButtonsVisible(true);
+        setPwaTexts(
+          "Pronto para baixar",
+          "Clique no botão abaixo para instalar o App Natal com ícone próprio neste dispositivo."
+        );
+      }
+    });
+
+    installBtns.forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        if (!deferredPrompt) return;
+        btn.disabled = true;
+        try {
+          deferredPrompt.prompt();
+          const choice = await deferredPrompt.userChoice;
+          deferredPrompt = null;
+          if (choice && choice.outcome === "accepted") {
+            applyInstalledState();
+          } else {
+            btn.disabled = false;
+          }
+        } catch {
+          btn.disabled = false;
+        }
+      });
+    });
+
+    window.addEventListener("appinstalled", function () {
+      deferredPrompt = null;
+      applyInstalledState();
+    });
+
+    if (mode === "pwa") return;
+  }
+
   // Botão "Copiar código Pix" na tela de confirmação do pedido
   const copyPixBtn = document.querySelector("[data-copy-pix]");
   const pixCodeEl = document.querySelector("[data-pix-code]");

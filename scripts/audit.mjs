@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ALLOWED_LOCAL_SCRIPTS = new Set(["assets/live.js", "assets\\live.js"]);
+const ALLOWED_LOCAL_SCRIPTS = new Set(["assets/live.js", "assets\\live.js", "sw.js"]);
 
 const FORBIDDEN_EXTENSIONS = new Set([
   ".php", ".phtml", ".py", ".rb", ".pl", ".sh", ".bash", ".bat", ".cmd", ".ps1",
